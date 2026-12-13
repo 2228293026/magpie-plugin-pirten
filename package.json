@@ -4,9 +4,13 @@
   "description": "magpie provider plugin: 星驰 (api.xingchiapi.com) OpenAI Responses 网关",
   "type": "module",
   "main": "./index.mjs",
-  "files": ["index.mjs", "README.md", "LICENSE", "icon.svg", "page/index.html", "page/app.js", "page/style.css"],
+  "files": ["index.mjs", "opencode-config.mjs", "xingchi-template.mjs", "README.md", "LICENSE", "icon.svg", "page/index.html", "page/app.js", "page/style.css", "scripts/export-opencode-config.mjs"],
   "keywords": ["opencode", "opencode-plugin", "magpie", "xingchi", "provider", "magpie-plugin"],
   "license": "MIT",
+  "dependencies": {
+    "acorn": "^8.19.2",
+    "acorn-walk": "^8.3.5"
+  },
   "repository": {
     "type": "git",
     "url": "git+https://github.com/postdare/magpie-plugin-xingchi.git"
@@ -34,6 +38,8 @@
     },
     "options": {
       "checkinEnabled": true,
+      "includeTemplateModels": false,
+      "modelLimits": {},
       "turnGuard": {
         "enabled": true,
         "onLimit": "fold",

@@ -10,8 +10,10 @@
 //    网关自报的支持列表（Codex、Kilo、Roo、Copilot、Grok 等）与实际放行集
 //    不一致——codex_cli_rs、kilo、roo、copilot、grok-cli 实测都被 403 拒绝。
 //    Bun 默认发 "Bun/x.y.z"，不在名单里，会被 client_not_allowed 拒绝。
-//    所以每次请求都要显式带一个放行的客户端 token；上游 agent 自带的 UA
-//    若已在名单里就保留，否则换成 UA_PRESETS 里的默认项。
+//    所以每次请求优先原样带上游 agent 的真实 UA（插件 config 钩子打开
+//    passthrough，让 Magpie 把 agent 的请求头透传给 fetch）；拿不到真实 UA
+//    （例如 Magpie 翻译请求时写成 magpie/<版本>）或真实 UA 被 403 client_not_allowed
+//    拒绝时，再按原先逻辑回退到 options.userAgent / 默认 UA。
 //
 // 2) 协议：网关不支持 Responses 的 store / previous_response_id 链式
 //    （previous_response_id is not available for this user），并且会把
@@ -25,8 +27,10 @@
 //    把超阈值的早期轮次折叠成摘要；网关仍判超限时紧急折叠并重试一次。
 //    详见下面「轮次上限」一节。
 
+import { BASE_URL, DEFAULT_USER_AGENT, fetchModelRows, modelCatalog } from "./opencode-config.mjs"
+import { createTemplateLoader } from "./xingchi-template.mjs"
+
 const PROVIDER = "xingchi"
-const BASE_URL = "https://api.xingchiapi.com/v1"
 
 // 网关放行的客户端 token（UA 的 "<token>/" 位置，实测）。
 const ALLOWED_UA_TOKENS = new Set([
@@ -51,10 +55,10 @@ const ALLOWED_UA_TOKENS = new Set([
 
 // 真实客户端的 User-Agent 预设：客户端名与版本格式都取自客户端本身。
 // 版本要跟着网关的白名单走（实测 2026-12-14）：OpenCode 现在要求 ≥2.0，1.x 直接
-// 403 client_not_allowed，所以这里写 2.4.0（网关提示的版本）；omp 取 npm 上的当前版本。
+// 403 client_not_allowed；默认值由 opencode-config.mjs 提供（当前 2.4.0）。
 // claude 预设保留但当前会被网关拒绝（不支持 Claude Code 跨协议），选中后由 403 回退兜住。
 const UA_PRESETS = {
-  opencode: "opencode/2.4.0",
+  opencode: DEFAULT_USER_AGENT,
   claude: "claude-cli/2.1.327 (external, cli)",
   cline: "Cline/3.0.74",
   cursor: "Cursor/1.0.3",
@@ -76,32 +80,6 @@ function uaMajorVersion(ua) {
 
 const DEFAULT_UA_KEY = "opencode"
 const DEFAULT_UA = UA_PRESETS[DEFAULT_UA_KEY]
-
-// 文本模型的静态兜底清单（网关另有 gpt-image-* 图片模型，其生图接口对本账号未开通，故不暴露）。
-// context/output 取 omp 内置目录里同名 id 的值（gpt-5.6-* 与 gpt-6-* 为 272000/128000，
-// gpt-6.1-* 为 500000/128000）；目录里没有的按 omp 的通用默认值 128000/32768。
-//
-// 这份清单只是兜底：登录后 provider.models 钩子会拉网关的实时清单，并逐个实测
-// 模型能不能带工具调用（见 probeToolSupport）。网关按模型分上游账号池，池子会变
-// （同一个模型昨天不支持工具、今天支持），所以能力不能写死在清单里。
-const MODELS = {
-  "gpt-5.6": { name: "GPT-5.6", context: 272000, output: 128000, efforts: ["low", "medium", "high", "xhigh", "max"] },
-  "gpt-5.6-sol": { name: "GPT-5.6 Sol", context: 272000, output: 128000, efforts: ["low", "medium", "high", "xhigh", "max"] },
-  "gpt-5.6-terra": { name: "GPT-5.6 Terra", context: 272000, output: 128000, efforts: ["low", "medium", "high", "xhigh", "max"] },
-  "gpt-5.6-luna": { name: "GPT-5.6 Luna", context: 272000, output: 128000, efforts: ["low", "medium", "high", "xhigh", "max"] },
-  "gpt-6": { name: "GPT-6", context: 272000, output: 128000, efforts: ["low", "medium", "high", "xhigh", "max"] },
-  "gpt-6-sol": { name: "GPT-6 Sol", context: 272000, output: 128000, efforts: ["low", "medium", "high", "xhigh", "max"] },
-  "gpt-6-luna": { name: "GPT-6 Luna", context: 272000, output: 128000, efforts: ["low", "medium", "high", "xhigh", "max"] },
-  "gpt-6-astra": { name: "GPT-6 Astra", context: 272000, output: 128000, efforts: ["low", "medium", "high", "xhigh", "max"] },
-  "gpt-6.1-sol": { name: "GPT-6.1 Sol", context: 500000, output: 128000, efforts: ["low", "medium", "high", "xhigh", "max"] },
-  "gpt-6.1-terra": { name: "GPT-6.1 Terra", context: 500000, output: 128000, efforts: ["low", "medium", "high", "xhigh", "max"] },
-  "gpt-5.5": { name: "GPT-5.5", context: 128000, output: 32768, efforts: ["low", "medium", "high", "xhigh"] },
-  "gpt-5.4": { name: "GPT-5.4", context: 128000, output: 32768, efforts: ["low", "medium", "high", "xhigh"] },
-  "gpt-5.4-mini": { name: "GPT-5.4 Mini", context: 128000, output: 32768, efforts: ["low", "medium", "high", "xhigh"] },
-  "gpt-5.3-codex-spark": { name: "GPT-5.3 Codex Spark", context: 128000, output: 32768, efforts: ["low", "medium", "high", "xhigh"] },
-  "gpt-5.2": { name: "GPT-5.2", context: 128000, output: 32768, efforts: ["low", "medium", "high", "xhigh"] },
-  "codex-auto-review": { name: "Codex Auto Review", context: 128000, output: 32768, efforts: ["low", "medium", "high", "xhigh"] },
-}
 
 function uaToken(ua) {
   if (!ua) return null
@@ -136,6 +114,36 @@ function pickUserAgent(current, override) {
   if (override && uaToken(override)) return override
   if (isAcceptableUserAgent(current)) return current
   return DEFAULT_UA
+}
+
+// 客户端请求里的真实 UA；Magpie 翻译请求或自己构造请求时会写成 magpie/<版本>，
+// 这时拿不到客户端真实 UA，返回 null。
+function clientUserAgent(ua) {
+  if (!ua) return null
+  const value = String(ua).trim()
+  if (!value || uaToken(value) === "magpie") return null
+  return value
+}
+
+// 真实 UA 用不了时按原先逻辑回退：先显式配置的 userAgent（预设或完整字符串），
+// 再默认 UA，去重且不重复当前已试过的值。
+function fallbackUserAgents(current, override) {
+  const out = []
+  for (const candidate of [pickUserAgent(null, override), DEFAULT_UA]) {
+    if (!candidate || candidate === current || out.includes(candidate)) continue
+    out.push(candidate)
+  }
+  return out
+}
+
+// 网关用 403 + client_not_allowed 拒绝 UA；其他 403（例如 batch_processing_not_allowed）不回退。
+async function isClientNotAllowedResponse(res) {
+  if (res.status !== 403) return false
+  try {
+    return (await res.clone().text()).includes("client_not_allowed")
+  } catch {
+    return false
+  }
 }
 
 function itemText(item) {
@@ -930,20 +938,6 @@ async function handleTurnLimit(res, { input, init, headers, requestText, bodyIsT
   return retry
 }
 
-function modelEntry(spec, id, toolCall = true) {
-  const variants = {}
-  for (const effort of spec.efforts) variants[effort] = {}
-  return {
-    id,
-    name: spec.name,
-    limit: { context: spec.context, output: spec.output },
-    reasoning: true,
-    tool_call: toolCall,
-    modalities: { input: ["text"] },
-    variants,
-  }
-}
-
 // 探测一个模型能不能带工具调用。
 //
 // 网关按模型分上游账号池，池子会变：同一个模型今天能带工具、明天可能不能
@@ -1244,6 +1238,8 @@ export const _internal = {
   normalizeResponsesBody,
   pickUserAgent,
   resolveUserAgent,
+  clientUserAgent,
+  fallbackUserAgents,
   uaToken,
   probeToolSupport,
   mapWithLimit,
@@ -1262,11 +1258,13 @@ export const _internal = {
 
 export const XingchiPlugin = async (input, options) => {
   const baseUrl = options?.baseUrl ?? BASE_URL
-  // options.userAgent：预设名或完整 UA 字符串。选了预设就一定用它，
-  // 不选则沿用上游 agent 自带的 UA（若网关放行）。
+  // options.userAgent：预设名或完整 UA 字符串，作为拿不到真实 UA 或真实 UA
+  // 被拒时的回退值；请求里能拿到的客户端真实 UA 总是优先原样发送。
   const userAgent = resolveUserAgent(options?.userAgent)
   // options.turnGuard：false 关闭轮次折叠；对象覆盖阈值等参数（见 README）。
   const turnGuard = resolveTurnGuard(options?.turnGuard)
+  const modelLimits = options?.modelLimits
+  const loadTemplate = createTemplateLoader()
   const panelBase = panelBaseFrom(baseUrl)
   // options.checkinEnabled：false 时宿主调签到直接返回 inactive，不发请求。
   const checkinEnabled = options?.checkinEnabled !== false
@@ -1274,11 +1272,14 @@ export const XingchiPlugin = async (input, options) => {
   return {
     config: async (cfg) => {
       cfg.provider ??= {}
+      // 此钩子也会在宿主加载其他插件时运行；等到列出星驰模型时才联网。
       cfg.provider[PROVIDER] ??= {
         name: "星驰 Xingchi",
         npm: "@ai-sdk/openai", // OpenAI Responses
         api: baseUrl,
-        models: Object.fromEntries(Object.entries(MODELS).map(([id, spec]) => [id, modelEntry(spec, id)])),
+        models: {},
+        // Magpie 会把 agent 的原始请求头（含真实 User-Agent）交给插件。
+        passthrough: true,
       }
     },
 
@@ -1334,9 +1335,14 @@ export const XingchiPlugin = async (input, options) => {
           apiKey: auth.key,
           headers: { "User-Agent": pickUserAgent(null, userAgent) },
           async fetch(input, init) {
-            const headers = new Headers(init?.headers)
+            let headers = new Headers(init?.headers)
             if (!headers.get("authorization")) headers.set("authorization", `Bearer ${auth.key}`)
-            headers.set("user-agent", pickUserAgent(headers.get("user-agent"), userAgent))
+
+            // 客户端真实 UA 优先原样透传；拿不到（例如 Magpie 翻译请求后写成 magpie/<版本>，
+            // 或客户端没带 UA）时再按原先的逻辑选 UA。
+            const incomingUa = headers.get("user-agent")
+            let sentUa = clientUserAgent(incomingUa) ?? pickUserAgent(incomingUa, userAgent)
+            headers.set("user-agent", sentUa)
 
             let body = init?.body
             let replayable = false
@@ -1349,15 +1355,17 @@ export const XingchiPlugin = async (input, options) => {
               replayable = true
             }
 
-            const res = await fetch(input, { ...init, headers, body })
+            let res = await fetch(input, { ...init, headers, body })
 
-            // 网关按 UA 第一段放行客户端；选了不被放行的 UA 时回退到默认 UA 再试一次。
-            if (res.status === 403 && replayable && headers.get("user-agent") !== DEFAULT_UA) {
-              const peek = await res.clone().text()
-              if (peek.includes("client_not_allowed")) {
-                const retry = new Headers(headers)
-                retry.set("user-agent", DEFAULT_UA)
-                return await fetch(input, { ...init, headers: retry, body })
+            // 真实 UA 被网关拒绝时，按原先逻辑回退到配置的 UA、再回退默认 UA。
+            if (res.status === 403 && replayable && (await isClientNotAllowedResponse(res))) {
+              for (const fallbackUa of fallbackUserAgents(sentUa, userAgent)) {
+                const retryHeaders = new Headers(headers)
+                retryHeaders.set("user-agent", fallbackUa)
+                headers = retryHeaders
+                sentUa = fallbackUa
+                res = await fetch(input, { ...init, headers, body })
+                if (!(await isClientNotAllowedResponse(res))) break
               }
             }
 
@@ -1371,50 +1379,28 @@ export const XingchiPlugin = async (input, options) => {
 
     provider: {
       id: PROVIDER,
-      async models(provider, { auth } = {}) {
+      async models(provider, { auth, refresh = false } = {}) {
         if (auth?.type !== "api" || !auth.key) return provider.models
         const ua = pickUserAgent(null, userAgent)
         let data
         try {
-          const res = await fetch(`${baseUrl}/models`, {
-            headers: { authorization: `Bearer ${auth.key}`, "user-agent": ua },
-          })
-          if (!res.ok) return provider.models
-          const body = await res.json()
-          if (!Array.isArray(body?.data)) return provider.models
-          data = body.data
+          data = await fetchModelRows(auth.key, { baseUrl, ua })
         } catch {
           return provider.models
         }
 
-        // 网关的实时清单：它只列出这个账号池现在真能用的模型（清单之外的模型
-        // 会报 "not supported by any configured account"），所以以它为准，
-        // 静态 MODELS 只用来补每个模型的名字和上下文/输出上限。
-        const out = {}
-        const ids = []
-        for (const row of data) {
-          const id = row?.id
-          if (!id || id.startsWith("gpt-image")) continue
-          ids.push(id)
-          const spec = MODELS[id]
-          if (spec) {
-            out[id] = modelEntry(spec, id)
-            continue
-          }
-          // 网关上新出现的文本模型：保守的上下文/输出上限，避免超过上游限制。
-          out[id] = {
-            id,
-            name: row.display_name ?? id,
-            limit: { context: 128000, output: 32768 },
-            reasoning: false,
-            tool_call: true,
-            modalities: { input: ["text"] },
-          }
+        // 模板公开、按进程缓存；每个账号的实时清单单独拉取。
+        let templateModels
+        try {
+          templateModels = await loadTemplate(refresh)
+        } catch {
+          console.warn("[xingchi] 无法读取星驰 OpenCode 模板，暂用网关提供的规格或保守默认值。")
         }
+        const out = modelCatalog(data, modelLimits, templateModels)
 
         // 逐个实测工具调用能力（缓存 6 小时）。探测失败就保持原值。
         // 探测是真请求，一次最多几个并发，别把网关打出限流。
-        await mapWithLimit(ids, 4, async (id) => {
+        await mapWithLimit(Object.keys(out), 4, async (id) => {
           const cached = cachedProbe(baseUrl, auth.key, id)
           if (cached !== undefined) {
             out[id].tool_call = cached
@@ -1426,6 +1412,14 @@ export const XingchiPlugin = async (input, options) => {
           out[id].tool_call = probed
         })
 
+        // 可选展示模板中其他型号。只探测清单确认的模型，避免为未开通的型号发请求。
+        if (options?.includeTemplateModels === true && templateModels) {
+          const listed = new Set(data.map((row) => typeof row === "string" ? row : row?.id))
+          const extra = Object.keys(templateModels).filter((id) => !listed.has(id))
+          for (const model of Object.values(modelCatalog(extra, modelLimits, templateModels))) {
+            out[model.id] = { ...model, name: `${model.name}（仅模板）`, tag: "当前 key 未列出" }
+          }
+        }
         return out
       },
     },

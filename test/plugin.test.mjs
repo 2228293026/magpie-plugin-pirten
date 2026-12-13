@@ -1,10 +1,12 @@
 import { expect, test } from "bun:test"
-import { _internal } from "../index.mjs"
+import { _internal, XingchiPlugin } from "../index.mjs"
 
 const {
   normalizeResponsesBody,
   pickUserAgent,
   resolveUserAgent,
+  clientUserAgent,
+  fallbackUserAgents,
   uaToken,
   probeToolSupport,
   mapWithLimit,
@@ -189,4 +191,103 @@ test("探测把各种网关回答归类", async () => {
   } finally {
     globalThis.fetch = original
   }
+})
+
+test("clientUserAgent 取客户端真实 UA，忽略 Magpie 自己写的 UA", () => {
+  expect(clientUserAgent("opencode/2.5.1")).toBe("opencode/2.5.1")
+  expect(clientUserAgent("  claude-cli/2.1.327 (external, cli) ")).toBe("claude-cli/2.1.327 (external, cli)")
+  expect(clientUserAgent("magpie/0.1.6302")).toBe(null)
+  expect(clientUserAgent("MAGPIE/9.9.9")).toBe(null)
+  expect(clientUserAgent(null)).toBe(null)
+  expect(clientUserAgent("")).toBe(null)
+})
+
+test("fallbackUserAgents 按配置 UA、默认 UA 去重回退", () => {
+  expect(fallbackUserAgents("opencode/2.5.1", null)).toEqual([DEFAULT_UA])
+  expect(fallbackUserAgents("opencode/1.19.6", "omp/19.6.0")).toEqual(["omp/19.6.0", DEFAULT_UA])
+  expect(fallbackUserAgents("omp/19.6.0", "omp/19.6.0")).toEqual([DEFAULT_UA])
+  expect(fallbackUserAgents(DEFAULT_UA, "omp/19.6.0")).toEqual(["omp/19.6.0"])
+  expect(fallbackUserAgents(DEFAULT_UA, null)).toEqual([])
+})
+
+test("config 钩子默认 provider 带 passthrough，且不覆盖用户已有配置", async () => {
+  const hooks = await XingchiPlugin({ client: {} }, {})
+  const custom = { name: "custom", npm: "x", api: "https://example.test", models: {}, passthrough: false }
+  const cfg = { provider: { xingchi: custom } }
+  await hooks.config(cfg)
+  expect(cfg.provider.xingchi).toEqual(custom)
+  expect(cfg.provider.xingchi.passthrough).toBe(false)
+
+  const empty = {}
+  await hooks.config(empty)
+  expect(empty.provider.xingchi.passthrough).toBe(true)
+  expect(empty.provider.xingchi.npm).toBe("@ai-sdk/openai")
+})
+
+async function runLoaderFetch(options, incomingHeaders, respond) {
+  const original = globalThis.fetch
+  const calls = []
+  globalThis.fetch = async (_url, init) => {
+    const headers = new Headers(init?.headers)
+    calls.push({ ua: headers.get("user-agent"), headers })
+    return respond(calls.length, headers)
+  }
+  try {
+    const hooks = await XingchiPlugin({ client: {} }, options)
+    const loader = await hooks.auth.loader(async () => ({ type: "api", key: "sk-test" }))
+    const response = await loader.fetch("https://api.xingchiapi.com/v1/responses", {
+      method: "POST",
+      headers: { "content-type": "application/json", ...incomingHeaders },
+      body: JSON.stringify({ model: "gpt-6.3-astra", input: "hi", stream: true }),
+    })
+    const text = await response.text()
+    return { status: response.status, text, calls }
+  } finally {
+    globalThis.fetch = original
+  }
+}
+
+const clientNotAllowed = () =>
+  new Response(JSON.stringify({ error: { code: "client_not_allowed", message: "client not allowed" } }), {
+    status: 403,
+    headers: { "content-type": "application/json" },
+  })
+
+test("loader.fetch 优先原样传出客户端真实 UA，即使配置了 userAgent", async () => {
+  const run = await runLoaderFetch({ userAgent: "omp/19.6.0" }, { "user-agent": "opencode/2.5.1" }, () => new Response("ok", { status: 200 }))
+  expect(run.status).toBe(200)
+  expect(run.calls.map((call) => call.ua)).toEqual(["opencode/2.5.1"])
+})
+
+test("拿不到真实 UA 时按原先逻辑使用配置 UA 或默认 UA", async () => {
+  let run = await runLoaderFetch({ userAgent: "opencode/2.5.1" }, { "user-agent": "magpie/0.1.6302" }, () => new Response("ok", { status: 200 }))
+  expect(run.calls.map((call) => call.ua)).toEqual(["opencode/2.5.1"])
+
+  run = await runLoaderFetch({}, { "user-agent": "magpie/0.1.6302" }, () => new Response("ok", { status: 200 }))
+  expect(run.calls.map((call) => call.ua)).toEqual([DEFAULT_UA])
+
+  run = await runLoaderFetch({}, {}, () => new Response("ok", { status: 200 }))
+  expect(run.calls.map((call) => call.ua)).toEqual([DEFAULT_UA])
+})
+
+test("真实 UA 被 403 client_not_allowed 拒绝时按原逻辑回退重试", async () => {
+  let run = await runLoaderFetch({}, { "user-agent": "opencode/1.19.6" }, (n) =>
+    n === 1 ? clientNotAllowed() : new Response("ok", { status: 200 }),
+  )
+  expect(run.status).toBe(200)
+  expect(run.calls.map((call) => call.ua)).toEqual(["opencode/1.19.6", DEFAULT_UA])
+
+  run = await runLoaderFetch({ userAgent: "omp/19.6.0" }, { "user-agent": "opencode/1.19.6" }, (n) =>
+    n < 3 ? clientNotAllowed() : new Response("ok", { status: 200 }),
+  )
+  expect(run.status).toBe(200)
+  expect(run.calls.map((call) => call.ua)).toEqual(["opencode/1.19.6", "omp/19.6.0", DEFAULT_UA])
+})
+
+test("其他 403（如 batch_processing_not_allowed）不触发 UA 回退", async () => {
+  const run = await runLoaderFetch({}, { "user-agent": "opencode/2.5.1" }, () =>
+    new Response(JSON.stringify({ error: { code: "batch_processing_not_allowed", message: "stream only" } }), { status: 403 }),
+  )
+  expect(run.status).toBe(403)
+  expect(run.calls.map((call) => call.ua)).toEqual(["opencode/2.5.1"])
 })

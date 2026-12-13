@@ -18,13 +18,13 @@ const cfg = {}
 await hooks.config(cfg)
 const provider = cfg.provider.xingchi
 console.log("provider:", provider.name, provider.npm, provider.api)
-console.log("静态兜底清单:", Object.keys(provider.models).length, "个")
 
 const loader = await hooks.auth.loader(async () => ({ type: "api", key: KEY }))
 console.log("loader baseURL:", loader.baseURL, "hasFetch:", typeof loader.fetch)
 
 const live = await hooks.provider.models(provider, { auth: { type: "api", key: KEY } })
 console.log("实时清单:", Object.keys(live).length, "->", Object.keys(live).join(","))
+console.table(Object.values(live).map(({ id, limit }) => ({ id, ...limit })))
 console.log(
   "tool_call 探测结果:",
   Object.entries(live)
