@@ -21,10 +21,25 @@ test("uaToken 只取斜杠前的客户端名", () => {
 })
 
 test("白名单内的 UA 保留，其余替换成默认客户端", () => {
-  expect(pickUserAgent("claude-cli/2.0.0")).toBe("claude-cli/2.0.0")
   expect(pickUserAgent("cursor/1.0")).toBe("cursor/1.0")
+  expect(pickUserAgent("Roo-Code/3.0.0")).toBe("Roo-Code/3.0.0")
   expect(pickUserAgent("Bun/1.4.2")).toBe(DEFAULT_UA)
   expect(pickUserAgent(null)).toBe(DEFAULT_UA)
+})
+
+// 网关现在按版本放行（实测 2026-12-14）：OpenCode 1.x 被 403，Claude Code 跨协议被拒。
+test("OpenCode 旧版本与 Claude Code 的 UA 不再保留", () => {
+  expect(pickUserAgent("opencode/1.19.6")).toBe(DEFAULT_UA)
+  expect(pickUserAgent("OPENCODE/1.0.0")).toBe(DEFAULT_UA)
+  expect(pickUserAgent("claude-cli/2.1.327 (external, cli)")).toBe(DEFAULT_UA)
+  expect(pickUserAgent("claude-code/2.0.0")).toBe(DEFAULT_UA)
+  expect(pickUserAgent("opencode/2.0.0")).toBe("opencode/2.0.0")
+  expect(pickUserAgent("opencode/2.4.0")).toBe("opencode/2.4.0")
+})
+
+test("默认 UA 必须是网关当前放行的版本", () => {
+  expect(DEFAULT_UA).toBe("opencode/2.4.0")
+  expect(pickUserAgent("Bun/1.4.2")).toBe(DEFAULT_UA)
 })
 
 test("显式配置的 UA 优先", () => {
@@ -122,6 +137,22 @@ test("mapWithLimit 空数组不报错", async () => {
   await mapWithLimit([], 4, async () => {
     throw new Error("不该被调用")
   })
+})
+
+test("探测请求必须带 stream: true（网关拒非流式）", async () => {
+  const original = globalThis.fetch
+  let sent = null
+  globalThis.fetch = async (_url, init) => {
+    sent = JSON.parse(init.body)
+    return new Response("event: response.created\n", { status: 200 })
+  }
+  try {
+    expect(await probeToolSupport("https://x/v1", "k", "m", "omp/1")).toBe(true)
+    expect(sent.stream).toBe(true)
+    expect(sent.tool_choice).toEqual({ type: "function", name: "probe_tool" })
+  } finally {
+    globalThis.fetch = original
+  }
 })
 
 test("探测把各种网关回答归类", async () => {

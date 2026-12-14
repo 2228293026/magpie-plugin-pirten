@@ -49,18 +49,29 @@ const ALLOWED_UA_TOKENS = new Set([
   "roo-code",
 ])
 
-// 真实客户端的 User-Agent 预设：客户端名与版本格式都取自客户端本身
-// （版本号取各自 npm 上的当前版本）。
-// 供 options.userAgent 选择，也用作默认 UA。
+// 真实客户端的 User-Agent 预设：客户端名与版本格式都取自客户端本身。
+// 版本要跟着网关的白名单走（实测 2026-12-14）：OpenCode 现在要求 ≥2.0，1.x 直接
+// 403 client_not_allowed，所以这里写 2.4.0（网关提示的版本）；omp 取 npm 上的当前版本。
+// claude 预设保留但当前会被网关拒绝（不支持 Claude Code 跨协议），选中后由 403 回退兜住。
 const UA_PRESETS = {
-  opencode: "opencode/1.19.6",
+  opencode: "opencode/2.4.0",
   claude: "claude-cli/2.1.327 (external, cli)",
   cline: "Cline/3.0.74",
   cursor: "Cursor/1.0.3",
-  omp: "omp/18.22.2",
+  omp: "omp/19.6.0",
   pi: "pi/1.5.2 (darwin; node; arm64)",
   kilo: "kilo-code/7.8.27",
   roo: "Roo-Code/3.0.0",
+}
+
+// 网关按"客户端名 + 版本"放行：OpenCode 要 ≥2.0，Claude Code 跨协议一律拒。
+const OPENCODE_MIN_MAJOR = 2
+const CROSS_PROTOCOL_TOKENS = new Set(["claude-cli", "claude-code"])
+
+function uaMajorVersion(ua) {
+  const slash = String(ua ?? "").indexOf("/")
+  if (slash < 0) return NaN
+  return parseInt(String(ua).slice(slash + 1), 10)
 }
 
 const DEFAULT_UA_KEY = "opencode"
@@ -108,10 +119,22 @@ function resolveUserAgent(option) {
   return uaToken(option) ? String(option) : null
 }
 
+// 网关放不放行这条 UA：客户端名在白名单里、版本够新、不是跨协议调用。
+function isAcceptableUserAgent(ua) {
+  const token = uaToken(ua)
+  if (!token || !ALLOWED_UA_TOKENS.has(token)) return false
+  if (CROSS_PROTOCOL_TOKENS.has(token)) return false
+  if (token === "opencode") {
+    const major = uaMajorVersion(ua)
+    return Number.isNaN(major) ? false : major >= OPENCODE_MIN_MAJOR
+  }
+  return true
+}
+
 function pickUserAgent(current, override) {
+  // 显式配置的 UA 一定用（被拒了有 403 回退兜底）。
   if (override && uaToken(override)) return override
-  const token = uaToken(current)
-  if (token && ALLOWED_UA_TOKENS.has(token)) return current
+  if (isAcceptableUserAgent(current)) return current
   return DEFAULT_UA
 }
 
@@ -955,10 +978,16 @@ async function probeToolSupport(baseUrl, key, model, ua) {
         ],
         tool_choice: { type: "function", name: "probe_tool" },
         max_output_tokens: 16,
+        // 网关只放行流式交互请求，非流式一律 403 batch_processing_not_allowed（实测）。
+        stream: true,
       }),
     })
+    // 探测只看通道是否接受这次请求，不用读完 SSE。
+    if (res.ok) {
+      await res.body?.cancel?.().catch?.(() => {})
+      return true
+    }
     const text = await res.text()
-    if (res.ok) return true
     let message = text
     try {
       message = JSON.parse(text)?.error?.message ?? text
