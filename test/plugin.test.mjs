@@ -29,18 +29,24 @@ test("白名单内的 UA 保留，其余替换成默认客户端", () => {
   expect(pickUserAgent(null)).toBe(DEFAULT_UA)
 })
 
-// 网关现在按版本放行（实测 2026-12-14）：OpenCode 1.x 被 403，Claude Code 跨协议被拒。
-test("OpenCode 旧版本与 Claude Code 的 UA 不再保留", () => {
+// 网关按版本放行（实测 2026-12-16）：OpenCode 2.5.1 起放行（2.4.0/2.4.5/2.5.0 被 403），
+// omp 19.0.0 起放行（18.x 被 403），Claude Code 跨协议被拒。
+test("被网关拒绝的旧版本 UA 不再保留", () => {
   expect(pickUserAgent("opencode/1.19.6")).toBe(DEFAULT_UA)
   expect(pickUserAgent("OPENCODE/1.0.0")).toBe(DEFAULT_UA)
+  expect(pickUserAgent("opencode/2.4.0")).toBe(DEFAULT_UA)
+  expect(pickUserAgent("opencode/2.4.5")).toBe(DEFAULT_UA)
+  expect(pickUserAgent("opencode/2.5.0")).toBe(DEFAULT_UA)
+  expect(pickUserAgent("omp/18.22.2")).toBe(DEFAULT_UA)
+  expect(pickUserAgent("omp/18.99.0")).toBe(DEFAULT_UA)
   expect(pickUserAgent("claude-cli/2.1.327 (external, cli)")).toBe(DEFAULT_UA)
   expect(pickUserAgent("claude-code/2.0.0")).toBe(DEFAULT_UA)
-  expect(pickUserAgent("opencode/2.0.0")).toBe("opencode/2.0.0")
-  expect(pickUserAgent("opencode/2.4.0")).toBe("opencode/2.4.0")
+  expect(pickUserAgent("opencode/2.5.1")).toBe("opencode/2.5.1")
+  expect(pickUserAgent("omp/19.0.0")).toBe("omp/19.0.0")
 })
 
 test("默认 UA 必须是网关当前放行的版本", () => {
-  expect(DEFAULT_UA).toBe("opencode/2.4.0")
+  expect(DEFAULT_UA).toBe("opencode/2.5.1")
   expect(pickUserAgent("Bun/1.4.2")).toBe(DEFAULT_UA)
 })
 
@@ -203,7 +209,7 @@ test("clientUserAgent 取客户端真实 UA，忽略 Magpie 自己写的 UA", ()
 })
 
 test("fallbackUserAgents 按配置 UA、默认 UA 去重回退", () => {
-  expect(fallbackUserAgents("opencode/2.5.1", null)).toEqual([DEFAULT_UA])
+  expect(fallbackUserAgents("opencode/2.6.1", null)).toEqual([DEFAULT_UA])
   expect(fallbackUserAgents("opencode/1.19.6", "omp/19.6.0")).toEqual(["omp/19.6.0", DEFAULT_UA])
   expect(fallbackUserAgents("omp/19.6.0", "omp/19.6.0")).toEqual([DEFAULT_UA])
   expect(fallbackUserAgents(DEFAULT_UA, "omp/19.6.0")).toEqual(["omp/19.6.0"])
@@ -282,17 +288,17 @@ test("已知会被拒的真实 UA 发送前就换成配置 UA / 默认 UA，不�
 })
 
 test("看不出问题却被 403 client_not_allowed 拒绝的真实 UA 仍按配置 UA、默认 UA 依次回退", async () => {
-  let run = await runLoaderFetch({}, { "user-agent": "opencode/2.5.1" }, (n) =>
+  let run = await runLoaderFetch({}, { "user-agent": "opencode/2.6.1" }, (n) =>
     n === 1 ? clientNotAllowed() : new Response("ok", { status: 200 }),
   )
   expect(run.status).toBe(200)
-  expect(run.calls.map((call) => call.ua)).toEqual(["opencode/2.5.1", DEFAULT_UA])
+  expect(run.calls.map((call) => call.ua)).toEqual(["opencode/2.6.1", DEFAULT_UA])
 
-  run = await runLoaderFetch({ userAgent: "omp/19.6.0" }, { "user-agent": "opencode/2.5.1" }, (n) =>
+  run = await runLoaderFetch({ userAgent: "omp/19.6.0" }, { "user-agent": "opencode/2.6.1" }, (n) =>
     n < 3 ? clientNotAllowed() : new Response("ok", { status: 200 }),
   )
   expect(run.status).toBe(200)
-  expect(run.calls.map((call) => call.ua)).toEqual(["opencode/2.5.1", "omp/19.6.0", DEFAULT_UA])
+  expect(run.calls.map((call) => call.ua)).toEqual(["opencode/2.6.1", "omp/19.6.0", DEFAULT_UA])
 })
 
 test("无 body 的请求被 403 client_not_allowed 拒绝也会回退 UA", async () => {
@@ -306,10 +312,10 @@ test("无 body 的请求被 403 client_not_allowed 拒绝也会回退 UA", async
     const hooks = await XingchiPlugin({ client: {} }, {})
     const loader = await hooks.auth.loader(async () => ({ type: "api", key: "sk-test" }))
     const res = await loader.fetch("https://api.xingchiapi.com/v1/models", {
-      headers: { "user-agent": "opencode/2.5.1" },
+      headers: { "user-agent": "opencode/2.6.1" },
     })
     expect(res.status).toBe(200)
-    expect(calls).toEqual(["opencode/2.5.1", DEFAULT_UA])
+    expect(calls).toEqual(["opencode/2.6.1", DEFAULT_UA])
   } finally {
     globalThis.fetch = original
   }

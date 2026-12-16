@@ -1,6 +1,6 @@
 {
   "name": "magpie-plugin-xingchi",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "magpie provider plugin: 星驰 (api.xingchiapi.com) OpenAI Responses 网关",
   "type": "module",
   "main": "./index.mjs",

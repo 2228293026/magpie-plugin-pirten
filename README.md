@@ -114,32 +114,31 @@ magpie plugin options magpie-plugin-xingchi "$(echo "$opts" | jq -c '.userAgent 
 
 可用预设：`opencode`（默认）、`claude`、`cline`、`cursor`、`omp`、`pi`、`kilo`、`roo`，
 也可以直接给完整的 UA 字符串。`userAgent` 现在作为**回退值**：客户端真实 UA 可用时优先发真实 UA，
-不配置 `userAgent` 时回退到默认的 `opencode/2.4.0`。详见下面的「User-Agent 白名单」。
+不配置 `userAgent` 时回退到默认的 `opencode/2.5.1`。详见下面的「User-Agent 白名单」。
 
 ## 网关限制与本插件的处理
 
 ### 1. User-Agent 白名单
 
-网关按 UA 的**第一段**（`/` 之前）判定客户端。实测规则：
+网关按 UA 的**客户端名**和**版本**判定。实测规则（2026-12-16）：
 
-- 只看第一段，版本号不参与校验（`opencode/任意版本` 都放行，`zzz/1.0` 被拒）；
-- 大小写不敏感（`OPENCODE/1.0` 与 `opencode/1.0` 都放行）；
-- 必须是 `<token>/…` 的形式，单独的 `opencode` 被拒。
+- 客户端名取 `/` 之前的第一段，大小写不敏感，必须在白名单里；必须是 `<token>/…` 的形式，
+  单独的 `opencode` 被拒；
+- 版本校验：OpenCode 要求 ≥2.5.1（实测 `2.4.0` / `2.4.5` / `2.5.0` 与所有 `1.x` 被 403，
+  `2.5.1` 起放行）；omp 要求 ≥19.0.0（`18.x` 被 403，`19.0.0` 起放行）；
+- Claude Code 跨协议一律 403（`claude-cli` / `claude-code`）。
 
 实测放行的 token：
 
-`claude-cli`、`claude-code`、`opencode`、`omp`、`pi`、`cline`、`cursor`、`trae`、
+`opencode`、`omp`、`pi`、`cline`、`cursor`、`trae`、
 `qoder`、`minis`、`zcode`、`hermes`、`hermes-agent`、`workbuddy`、
 `deepseek-harness`、`kilo-code`、`roo-code`
 
-其余（例如 Bun 默认的 `Bun/1.4.2`）返回 403：
+其余（例如 `Bun/1.4.2`、`codex`、`codex-cli`、`cursor-agent`、`opencode-cli`）返回 403：
 
 ```json
-{"error":{"code":"client_not_allowed","message":"本站仅支持编程客户端使用：…"}}
+{"error":{"code":"client_not_allowed","message":"本站 OpenAI 模型仅支持最新官方交互式编程客户端使用，请升级客户端至最新版本后重试"}}
 ```
-
-网关自报的支持列表（Codex、Kilo、Roo、Copilot、Grok）与实际放行集**不一致**：
-`codex_cli_rs`、`kilo`、`roo`、`copilot`、`grok-cli` 实测都被 403 拒绝。
 
 #### UA 优先级与回退
 
@@ -147,10 +146,10 @@ magpie plugin options magpie-plugin-xingchi "$(echo "$opts" | jq -c '.userAgent 
 （包括真实 `User-Agent`）交给插件（已有的自定义提供商配置不会被覆盖）。实际行为：
 
 1. **真实 UA 优先**：请求头里的 `User-Agent` 不是 Magpie 自己写的 `magpie/<版本>`，且通过已知规则
-   （客户端名在白名单、OpenCode ≥2.0、不是 Claude Code 跨协议）时，原样发给星驰；客户端升级后
+   （客户端名在白名单、OpenCode ≥2.5.1、omp ≥19.0.0、不是 Claude Code 跨协议）时，原样发给星驰；客户端升级后
    插件自动跟着用新版本。
 2. **已知会被拒的直接换**：不在白名单、旧版 OpenCode、Claude Code 这几种真实 UA 在发送前就换成
-   回退 UA（`options.userAgent`，没配置则默认 `opencode/2.4.0`），不白吃一次 403。
+   回退 UA（`options.userAgent`，没配置则默认 `opencode/2.5.1`），不白吃一次 403。
 3. **拿不到真实 UA 时同样回退**：请求没带 UA，或 Magpie 翻译/改写请求把它换成了 `magpie/<版本>`，
    就用配置的 `userAgent` / 默认 UA。
 4. **真实 UA 被拒时回退重试**：规则没挡住但星驰仍返回 `403 client_not_allowed` 时，先用配置的
@@ -173,28 +172,33 @@ magpie plugin options magpie-plugin-xingchi '{"userAgent":"claude-cli/2.1.327 (e
 
 | 预设 | 实际发送的 UA |
 | --- | --- |
-| `opencode`（默认） | `opencode/2.4.0` |
+| `opencode`（默认） | `opencode/2.5.1` |
 | `claude` | `claude-cli/2.1.327 (external, cli)` |
 | `cline` | `Cline/3.0.74` |
 | `cursor` | `Cursor/1.0.3` |
-| `omp` | `omp/19.6.0` |
+| `omp` | `omp/19.7.0` |
 | `pi` | `pi/1.5.2 (darwin; node; arm64)` |
 | `kilo` | `kilo-code/7.8.27` |
 | `roo` | `Roo-Code/3.0.0` |
 
 每个预设的客户端名和版本号都取自该客户端自己（npm 上的当前版本 /
-客户端自己的 UA 构造代码）。**版本要跟着网关的白名单走**：实测 2026-12-14 起
-OpenCode 要求 ≥2.0（1.19.6 直接 403），所以默认写 `opencode/2.4.0`。
+客户端自己的 UA 构造代码）。**版本要跟着网关的白名单走**：实测 2026-12-16 起
+OpenCode 要求 ≥2.5.1，所以默认写 `opencode/2.5.1`（GitHub `anomalyco/opencode` 最新 release）。
 
-网关曾经**按"客户端名 + 版本"放行**，实测（同一把 key、同一模型；真实客户端 UA 现在会先原样尝试，
+网关**按"客户端名 + 版本"放行**，实测（同一把 key、同一模型；真实客户端 UA 现在会先原样尝试，
 被拒后才走上面的回退）：
 
-| UA | 结果 |
+| UA | 结果（2026-12-16） |
 | --- | --- |
-| `opencode/1.19.6` | 403 `client_not_allowed` |
-| `opencode/2.0.0` / `2.4.0` / `2.6.1` | 200 |
-| `claude-cli/2.1.327 (external, cli)` | 403（网关明说不支持 Claude Code 跨协议） |
-| `omp/18.22.2`、`pi/1.5.2`、`Cline/3.0.74`、`Cursor/1.0.3`、`kilo-code/7.8.27`、`Roo-Code/3.0.0` | 200 |
+| `opencode/1.19.6`、`2.4.0`、`2.4.5`、`2.5.0` | 403 `client_not_allowed` |
+| `opencode/2.5.1` 及以上（实测到 `3.0.0`） | 通过 UA 检查 |
+| `omp/18.22.2`、`18.99.0` | 403 `client_not_allowed` |
+| `omp/19.0.0` 及以上 | 通过 UA 检查 |
+| `claude-cli/2.1.327 (external, cli)`、`claude-code/…` | 403（不支持 Claude Code 跨协议） |
+| `pi/1.5.2`、`Cline/3.0.74`、`Cursor/1.0.3`、`kilo-code/7.8.27`、`Roo-Code/3.0.0` | 通过 UA 检查 |
+
+探测时（2026-12-16）网关上游恰好全部返回 `503 Service temporarily unavailable`，
+所以表中"通过 UA 检查"指不再返回 `403 client_not_allowed`。
 
 所以 `claude` 预设现在会被拒——选中它也没关系，403 回退会自动换成默认 UA 重试。
 `opencode` 模式下不必手动追版本号：直接使用客户端真实 UA，只有拿不到或被拒时才回退到预设/默认值。

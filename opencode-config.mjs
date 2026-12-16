@@ -1,8 +1,8 @@
 import { fetchXingchiOpenCodeModels } from "./xingchi-template.mjs"
 
 export const BASE_URL = "https://api.xingchiapi.com/v1"
-// 星驰现在要求 OpenCode >= 2.0；与上游插件保持一致。
-export const DEFAULT_USER_AGENT = "opencode/2.4.0"
+// 星驰现在只放行较新的 OpenCode（实测 2026-12-16：2.5.1 起放行，2.4.0/2.4.5/2.5.0 被 403）。
+export const DEFAULT_USER_AGENT = "opencode/2.5.1"
 const FALLBACK = { context: 128000, output: 32768 }
 
 const MODEL_ID = /^[A-Za-z0-9][A-Za-z0-9._:/@-]*$/

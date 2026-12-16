@@ -54,28 +54,39 @@ const ALLOWED_UA_TOKENS = new Set([
 ])
 
 // 真实客户端的 User-Agent 预设：客户端名与版本格式都取自客户端本身。
-// 版本要跟着网关的白名单走（实测 2026-12-14）：OpenCode 现在要求 ≥2.0，1.x 直接
-// 403 client_not_allowed；默认值由 opencode-config.mjs 提供（当前 2.4.0）。
-// claude 预设保留但当前会被网关拒绝（不支持 Claude Code 跨协议），选中后由 403 回退兜住。
+// 版本要跟着网关的白名单走（实测 2026-12-16）：OpenCode 要求 ≥2.5.1（2.4.0/2.4.5/2.5.0
+// 及所有 1.x 被 403），omp 要求 ≥19.0.0（18.x 被 403）；默认值由 opencode-config.mjs 提供
+// （当前 2.5.1）。claude 预设保留但当前会被网关拒绝（不支持 Claude Code 跨协议），选中后由 403 回退兜住。
 const UA_PRESETS = {
   opencode: DEFAULT_USER_AGENT,
   claude: "claude-cli/2.1.327 (external, cli)",
   cline: "Cline/3.0.74",
   cursor: "Cursor/1.0.3",
-  omp: "omp/19.6.0",
+  omp: "omp/19.7.0",
   pi: "pi/1.5.2 (darwin; node; arm64)",
   kilo: "kilo-code/7.8.27",
   roo: "Roo-Code/3.0.0",
 }
 
-// 网关按"客户端名 + 版本"放行：OpenCode 要 ≥2.0，Claude Code 跨协议一律拒。
-const OPENCODE_MIN_MAJOR = 2
+// 网关按"客户端名 + 版本"放行，Claude Code 跨协议一律拒。版本下限取实测放行的最低版本：
+// OpenCode 2.5.1，omp 19.0.0。
+const OPENCODE_MIN_VERSION = [2, 5, 1]
+const OMP_MIN_VERSION = [19, 0, 0]
 const CROSS_PROTOCOL_TOKENS = new Set(["claude-cli", "claude-code"])
 
-function uaMajorVersion(ua) {
+function uaVersionParts(ua) {
   const slash = String(ua ?? "").indexOf("/")
-  if (slash < 0) return NaN
-  return parseInt(String(ua).slice(slash + 1), 10)
+  if (slash < 0) return null
+  const match = /^(\d+)\.(\d+)\.(\d+)/.exec(String(ua).slice(slash + 1).trim())
+  return match ? [Number(match[1]), Number(match[2]), Number(match[3])] : null
+}
+
+function versionAtLeast(parts, min) {
+  if (!parts) return false
+  for (let i = 0; i < 3; i++) {
+    if (parts[i] !== min[i]) return parts[i] > min[i]
+  }
+  return true
 }
 
 const DEFAULT_UA_KEY = "opencode"
@@ -102,10 +113,8 @@ function isAcceptableUserAgent(ua) {
   const token = uaToken(ua)
   if (!token || !ALLOWED_UA_TOKENS.has(token)) return false
   if (CROSS_PROTOCOL_TOKENS.has(token)) return false
-  if (token === "opencode") {
-    const major = uaMajorVersion(ua)
-    return Number.isNaN(major) ? false : major >= OPENCODE_MIN_MAJOR
-  }
+  if (token === "opencode") return versionAtLeast(uaVersionParts(ua), OPENCODE_MIN_VERSION)
+  if (token === "omp") return versionAtLeast(uaVersionParts(ua), OMP_MIN_VERSION)
   return true
 }
 
