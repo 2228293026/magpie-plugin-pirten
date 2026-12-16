@@ -276,3 +276,22 @@ test("config exporter honors only the installed Xingchi plugin's model limits", 
     { spec: "fork/magpie-plugin-xingchi", options: { modelLimits: { "gpt-6.3-astra": { context: 777000 } } } },
   ] }, pluginPath)).toEqual({ "gpt-6.3-astra": { context: 777000 } })
 })
+
+test("模板读取失败时正常导出退回网关返回的规格", async () => {
+  const config = await fetchOpenCodeConfig("sk-key", {
+    fetchImpl: async (url) => {
+      if (String(url).startsWith("https://xingchiapi.com/")) return new Response("down", { status: 500 })
+      return Response.json({ data: [{ id: "gpt-6.3-astra", limit: { context: 900000, output: 64000 } }] })
+    },
+  })
+  expect(config.providers.xingchi.models["gpt-6.3-astra"].limit).toEqual({ context: 900000, output: 64000 })
+})
+
+test("--template 导出没有网关行可退，模板失败仍报错", async () => {
+  await expect(
+    fetchOpenCodeConfig(undefined, {
+      templateOnly: true,
+      fetchImpl: async () => new Response("down", { status: 500 }),
+    }),
+  ).rejects.toThrow("HTTP 500")
+})

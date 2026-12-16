@@ -146,13 +146,16 @@ magpie plugin options magpie-plugin-xingchi "$(echo "$opts" | jq -c '.userAgent 
 插件生成的默认提供商配置带 `passthrough: true`，让 Magpie 把 agent 的原始请求头
 （包括真实 `User-Agent`）交给插件（已有的自定义提供商配置不会被覆盖）。实际行为：
 
-1. **真实 UA 优先**：请求头里的 `User-Agent` 只要不是 Magpie 自己写的 `magpie/<版本>`，就原样发给星驰，
-   不受 `userAgent` 配置和旧白名单预判影响；客户端升级后插件自动跟着用新版本。
-2. **拿不到真实 UA 时回退原逻辑**：请求没带 UA，或 Magpie 翻译/改写请求把它换成了 `magpie/<版本>`，
-   就使用 `options.userAgent`（预设名或完整 UA 字符串）；没配置则用默认 UA `opencode/2.4.0`。
-3. **真实 UA 被拒时回退重试**：星驰返回 `403 client_not_allowed` 时，先用配置的 `userAgent`
-   （若与已试的不同），再用默认 UA 重试，最多各试一次；其他 403（例如非流式的
-   `batch_processing_not_allowed`）不会触发 UA 回退。
+1. **真实 UA 优先**：请求头里的 `User-Agent` 不是 Magpie 自己写的 `magpie/<版本>`，且通过已知规则
+   （客户端名在白名单、OpenCode ≥2.0、不是 Claude Code 跨协议）时，原样发给星驰；客户端升级后
+   插件自动跟着用新版本。
+2. **已知会被拒的直接换**：不在白名单、旧版 OpenCode、Claude Code 这几种真实 UA 在发送前就换成
+   回退 UA（`options.userAgent`，没配置则默认 `opencode/2.4.0`），不白吃一次 403。
+3. **拿不到真实 UA 时同样回退**：请求没带 UA，或 Magpie 翻译/改写请求把它换成了 `magpie/<版本>`，
+   就用配置的 `userAgent` / 默认 UA。
+4. **真实 UA 被拒时回退重试**：规则没挡住但星驰仍返回 `403 client_not_allowed` 时，先用配置的
+   `userAgent`（若与已试的不同），再用默认 UA 重试，最多各试一次（JSON 请求体和无 body 的请求都
+   可重试）；其他 403（例如非流式的 `batch_processing_not_allowed`）不会触发 UA 回退。
 
 `userAgent` 选项只影响回退，不再压过客户端真实 UA。下面两条是**整体覆盖**写法的样子
 （会清掉其他选项）；要保留 `turnGuard` 等字段，按上面「选 UA」一节的读 → 改 → 写回写法

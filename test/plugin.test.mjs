@@ -270,18 +270,49 @@ test("拿不到真实 UA 时按原先逻辑使用配置 UA 或默认 UA", async 
   expect(run.calls.map((call) => call.ua)).toEqual([DEFAULT_UA])
 })
 
-test("真实 UA 被 403 client_not_allowed 拒绝时按原逻辑回退重试", async () => {
-  let run = await runLoaderFetch({}, { "user-agent": "opencode/1.19.6" }, (n) =>
+test("已知会被拒的真实 UA 发送前就换成配置 UA / 默认 UA，不白吃 403", async () => {
+  let run = await runLoaderFetch({}, { "user-agent": "opencode/1.19.6" }, () => new Response("ok", { status: 200 }))
+  expect(run.status).toBe(200)
+  expect(run.calls.map((call) => call.ua)).toEqual([DEFAULT_UA])
+
+  run = await runLoaderFetch({ userAgent: "omp/19.6.0" }, { "user-agent": "claude-cli/2.1.327 (external, cli)" }, () =>
+    new Response("ok", { status: 200 }),
+  )
+  expect(run.calls.map((call) => call.ua)).toEqual(["omp/19.6.0"])
+})
+
+test("看不出问题却被 403 client_not_allowed 拒绝的真实 UA 仍按配置 UA、默认 UA 依次回退", async () => {
+  let run = await runLoaderFetch({}, { "user-agent": "opencode/2.5.1" }, (n) =>
     n === 1 ? clientNotAllowed() : new Response("ok", { status: 200 }),
   )
   expect(run.status).toBe(200)
-  expect(run.calls.map((call) => call.ua)).toEqual(["opencode/1.19.6", DEFAULT_UA])
+  expect(run.calls.map((call) => call.ua)).toEqual(["opencode/2.5.1", DEFAULT_UA])
 
-  run = await runLoaderFetch({ userAgent: "omp/19.6.0" }, { "user-agent": "opencode/1.19.6" }, (n) =>
+  run = await runLoaderFetch({ userAgent: "omp/19.6.0" }, { "user-agent": "opencode/2.5.1" }, (n) =>
     n < 3 ? clientNotAllowed() : new Response("ok", { status: 200 }),
   )
   expect(run.status).toBe(200)
-  expect(run.calls.map((call) => call.ua)).toEqual(["opencode/1.19.6", "omp/19.6.0", DEFAULT_UA])
+  expect(run.calls.map((call) => call.ua)).toEqual(["opencode/2.5.1", "omp/19.6.0", DEFAULT_UA])
+})
+
+test("无 body 的请求被 403 client_not_allowed 拒绝也会回退 UA", async () => {
+  const original = globalThis.fetch
+  const calls = []
+  globalThis.fetch = async (_url, init) => {
+    calls.push(new Headers(init?.headers).get("user-agent"))
+    return calls.length < 2 ? clientNotAllowed() : new Response("ok", { status: 200 })
+  }
+  try {
+    const hooks = await XingchiPlugin({ client: {} }, {})
+    const loader = await hooks.auth.loader(async () => ({ type: "api", key: "sk-test" }))
+    const res = await loader.fetch("https://api.xingchiapi.com/v1/models", {
+      headers: { "user-agent": "opencode/2.5.1" },
+    })
+    expect(res.status).toBe(200)
+    expect(calls).toEqual(["opencode/2.5.1", DEFAULT_UA])
+  } finally {
+    globalThis.fetch = original
+  }
 })
 
 test("其他 403（如 batch_processing_not_allowed）不触发 UA 回退", async () => {

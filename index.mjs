@@ -1338,14 +1338,17 @@ export const XingchiPlugin = async (input, options) => {
             let headers = new Headers(init?.headers)
             if (!headers.get("authorization")) headers.set("authorization", `Bearer ${auth.key}`)
 
-            // 客户端真实 UA 优先原样透传；拿不到（例如 Magpie 翻译请求后写成 magpie/<版本>，
-            // 或客户端没带 UA）时再按原先的逻辑选 UA。
+            // 客户端真实 UA 优先原样透传；已知会被网关拒的（旧 OpenCode、Claude Code、
+            // 不在白名单的客户端）先用规则挡掉，不白吃一次 403；拿不到真实 UA（Magpie
+            // 翻译时写成 magpie/<版本>，或客户端没带 UA）时同样走配置 UA / 默认 UA。
             const incomingUa = headers.get("user-agent")
-            let sentUa = clientUserAgent(incomingUa) ?? pickUserAgent(incomingUa, userAgent)
+            const realUa = clientUserAgent(incomingUa)
+            let sentUa = realUa && isAcceptableUserAgent(realUa) ? realUa : pickUserAgent(null, userAgent)
             headers.set("user-agent", sentUa)
 
             let body = init?.body
-            let replayable = false
+            // 无 body 的请求（GET 等）没有可重放内容，403 回退也要能重试。
+            let replayable = body == null
             let requestText = null
             const bodyIsText = typeof body === "string"
             if (body != null && !headers.get("content-type")?.includes("multipart")) {

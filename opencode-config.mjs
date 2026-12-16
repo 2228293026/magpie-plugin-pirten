@@ -141,6 +141,12 @@ export async function fetchModelRows(apiKey, { baseUrl = BASE_URL, ua = DEFAULT_
 export async function fetchOpenCodeConfig(apiKey, { fetchImpl, modelLimits, templateOnly = false } = {}) {
   const rows = templateOnly ? null : await fetchModelRows(apiKey, { fetchImpl })
   if (rows?.length === 0) throw new Error("This API key has no usable text models in its Xingchi account group")
-  const templateModels = await fetchXingchiOpenCodeModels({ fetchImpl })
+  let templateModels = {}
+  try {
+    templateModels = await fetchXingchiOpenCodeModels({ fetchImpl })
+  } catch (error) {
+    // --template 没有网关行可退；正常导出退回网关返回的规格。
+    if (templateOnly) throw error
+  }
   return buildOpenCodeConfig(rows ?? Object.keys(templateModels), { modelLimits, templateModels })
 }
