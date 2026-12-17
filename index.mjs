@@ -1072,6 +1072,8 @@ async function panelRequest(panelBase, path, { token, method = "GET", body, ua }
     method,
     headers,
     body: body === undefined ? undefined : JSON.stringify(body),
+    credentials: "omit",
+    redirect: "error",
     signal: AbortSignal.timeout(PANEL_TIMEOUT_MS),
   })
   const text = await res.text()
@@ -1113,6 +1115,8 @@ async function refreshPanelSession(panelBase, refreshToken, ua) {
 async function persistPanelTokens(input, auth, next) {
   const updated = {
     ...auth,
+    ...(auth?.panelToken !== undefined ? { panelToken: next.accessToken } : {}),
+    ...(auth?.refresh !== undefined ? { refresh: next.refreshToken } : {}),
     metadata: { ...(auth?.metadata ?? {}), accessToken: next.accessToken, panelToken: next.accessToken, refreshToken: next.refreshToken },
   }
   try {
@@ -1124,6 +1128,35 @@ async function persistPanelTokens(input, auth, next) {
       await input.auth.set({ path: { id: PROVIDER }, body: updated })
     }
   } catch {}
+}
+
+// 与网页「使用 API 密钥」相同，先定位当前 key，再看它的分组平台。
+// 不把 key 放进查询串，不把另一把 key 的分组当成当前 key；私密清单不进入公开模板缓存。
+async function findPanelKey({ panelBase, auth, ua, input }) {
+  let token = panelTokenOf(auth)
+  let renewed = false
+  const pageSize = 100
+  for (let page = 1; page <= 100; page++) {
+    const read = () => panelRequest(panelBase, `/keys?page=${page}&page_size=${pageSize}`, { token, ua })
+    let res = await read()
+    if (res.status === 401 && !renewed) {
+      renewed = true
+      const next = await refreshPanelSession(panelBase, panelRefreshTokenOf(auth), ua)
+      if (!next) throw new Error("Xingchi web session expired")
+      token = next.accessToken
+      await persistPanelTokens(input, auth, next)
+      res = await read()
+    }
+    if (!panelSucceeded(res) || !Array.isArray(res.data?.items)) {
+      throw new Error("Could not read Xingchi's API key page")
+    }
+    const key = res.data.items.find((item) => item?.key === auth.key.trim())
+    if (key) return key
+    const pages = res.data.pages
+    const lastPage = Number.isSafeInteger(pages) && pages >= 0 ? page >= pages : res.data.items.length < pageSize
+    if (lastPage) break
+  }
+  return null
 }
 
 function checkinStatusVerdict(status) {
@@ -1206,7 +1239,7 @@ async function tokenFingerprintId(token) {
   }
 }
 
-// 网页令牌登录：签到要面板 JWT，发请求要 API key，两者都要填。
+// 网页会话保存在账号的 localStorage 令牌里，用于读取当前 API key 对应的密钥脚本；API key 用于实际请求。
 function tokenLoginMethod({ panelBase, ua }) {
   return {
     type: "api",
@@ -1395,18 +1428,42 @@ export const XingchiPlugin = async (input, options) => {
         if (auth?.type !== "api" || !auth.key) return provider.models
         const ua = pickUserAgent(null, userAgent)
         let data
-        try {
-          data = await fetchModelRows(auth.key, { baseUrl, ua })
-        } catch {
-          return provider.models
+        let templateModels
+        let fromKeyScript = false
+        let templateAttempted = false
+
+        // 通过网页会话登录时，以当前 key 的「使用 API 密钥 → OpenCode」脚本为准，
+        // 不再让 /v1/models 的短清单把脚本里的模型裁掉。本站脚本按分组平台生成。
+        if (panelTokenOf(auth)) {
+          try {
+            const key = await findPanelKey({ panelBase, auth, ua, input })
+            if (key?.group?.platform === "openai" && key.group.claude_code_only !== true) {
+              templateAttempted = true
+              templateModels = await loadTemplate(refresh)
+              data = Object.keys(templateModels)
+              fromKeyScript = true
+            } else {
+              console.warn("[xingchi] 网页未找到当前 API key 的 OpenAI 使用脚本，退回 /v1/models。")
+            }
+          } catch {
+            console.warn("[xingchi] 无法读取当前 API key 的网页使用脚本，退回 /v1/models；请检查网页会话。")
+          }
         }
 
-        // 模板公开、按进程缓存；每个账号的实时清单单独拉取。
-        let templateModels
-        try {
-          templateModels = await loadTemplate(refresh)
-        } catch {
-          console.warn("[xingchi] 无法读取星驰 OpenCode 模板，暂用网关提供的规格或保守默认值。")
+        // 没有网页会话、匹配不到当前 key 或脚本读取失败时，保持原来的清单逻辑。
+        if (!fromKeyScript) {
+          try {
+            data = await fetchModelRows(auth.key, { baseUrl, ua })
+          } catch {
+            return provider.models
+          }
+          if (!templateAttempted) {
+            try {
+              templateModels = await loadTemplate(refresh)
+            } catch {
+              console.warn("[xingchi] 无法读取星驰 OpenCode 模板，暂用网关提供的规格或保守默认值。")
+            }
+          }
         }
         const out = modelCatalog(data, modelLimits, templateModels)
 
@@ -1425,7 +1482,7 @@ export const XingchiPlugin = async (input, options) => {
         })
 
         // 可选展示模板中其他型号。只探测清单确认的模型，避免为未开通的型号发请求。
-        if (options?.includeTemplateModels === true && templateModels) {
+        if (!fromKeyScript && options?.includeTemplateModels === true && templateModels) {
           const listed = new Set(data.map((row) => typeof row === "string" ? row : row?.id))
           const extra = Object.keys(templateModels).filter((id) => !listed.has(id))
           for (const model of Object.values(modelCatalog(extra, modelLimits, templateModels))) {
