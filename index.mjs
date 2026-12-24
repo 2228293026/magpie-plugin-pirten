@@ -4,6 +4,7 @@
 // 100 轮之前压缩旧历史，避免命中网关的会话轮数硬限制。
 
 import { BASE_URL, DEFAULT_USER_AGENT, fetchModelRows, modelCatalog } from "./opencode-config.mjs"
+import { compactionResponse, expandMagpieSummary, isCompactionRequest } from "./compaction.mjs"
 
 // Pirten provider plugin.
 const PROVIDER = "pirten"
@@ -35,7 +36,7 @@ function itemText(item) {
 }
 
 // 把 Responses 请求体（已解析的对象）改写成网关能接受的形式，原地修改。
-function normalizeResponsesObject(body) {
+function normalizeResponsesObject(body, expandSummaries = false) {
   // 网关没有 store 链，previous_response_id 一律被拒。
   if ("previous_response_id" in body) delete body.previous_response_id
   body.store = false
@@ -50,11 +51,11 @@ function normalizeResponsesObject(body) {
         if (t) systemParts.push(t)
         continue
       }
-      kept.push(item)
+      kept.push(expandSummaries ? expandMagpieSummary(item) : item)
     }
+    if (expandSummaries || systemParts.length) body.input = kept
     if (systemParts.length) {
       if (kept.length) {
-        body.input = kept
         body.instructions = [body.instructions, ...systemParts].filter(Boolean).join("\n\n")
       } else {
         // 网关要求 input 里至少有 user 内容；只有 system 时降级成一条 user 消息。
@@ -388,7 +389,7 @@ function renderDigest({ userTexts, assistantTexts, toolLogs, files }, meta, opts
   return full
 }
 
-function buildResponsesDigest(foldedItems, meta, opts) {
+function collectResponsesContext(foldedItems) {
   const userTexts = []
   const assistantTexts = []
   const toolLogs = []
@@ -421,7 +422,51 @@ function buildResponsesDigest(foldedItems, meta, opts) {
       toolLogs.push(`${name}(${clipText(args.replace(/\s+/g, " "), 110)})${result ? ` → ${result}` : ""}`)
     }
   }
-  return renderDigest({ userTexts, assistantTexts, toolLogs, files }, meta, opts)
+  return { userTexts, assistantTexts, toolLogs, files }
+}
+
+// Codex 在上次摘要之前还会回放旧的用户消息。只追加之后的新内容，
+// 避免把已有摘要当成普通用户消息再次截到 1200 字符。
+function buildCompactionSummary(history, maxChars) {
+  const title = "会话交接摘要（历史记录，按最新用户要求继续）"
+  const codexPrefix = "Another language model started to solve this problem and produced a summary"
+  let previous = ""
+  let start = 0
+  for (let i = history.length - 1; i >= 0; i--) {
+    const item = history[i]
+    const fromMagpie = item?.type === "compaction"
+    if (!fromMagpie && !isResponsesMessage(item, "user")) continue
+    const text = itemText(expandMagpieSummary(item))
+    if (!fromMagpie && !text.startsWith(codexPrefix)) continue
+    const marker = text.indexOf(title)
+    if (marker < 0) continue
+    previous = text.slice(marker + title.length).trim()
+    start = i + 1
+    break
+  }
+
+  const items = expandArchives(history.slice(start), unpackResponsesArchive).map(expandMagpieSummary)
+  const { userTexts, assistantTexts, files, toolLogs } = collectResponsesContext(items)
+  const sections = []
+  if (previous) sections.push({ heading: "\n\n", text: previous })
+  for (const [name, lines] of [
+    ["用户目标与要求", userTexts],
+    ["进展与结论", assistantTexts],
+    ["涉及文件", [...files].slice(-80)],
+    ["近期工具记录", toolLogs.slice(-25)],
+  ]) {
+    if (lines.length) sections.push({ heading: "\n\n## " + name + "\n", text: lines.join("\n") })
+  }
+
+  // 给每个非空部分留出空间，短的部分按实际长度分配，剩余预算留给长的部分。
+  let budget = maxChars - title.length
+  for (const section of sections) budget -= section.heading.length
+  const byLength = [...sections].sort((a, b) => a.text.length - b.text.length)
+  for (const [index, section] of byLength.entries()) {
+    section.text = clipText(section.text, Math.floor(budget / (byLength.length - index)))
+    budget -= section.text.length
+  }
+  return title + sections.map(({ heading, text }) => heading + text).join("")
 }
 
 function buildChatDigest(foldedMsgs, meta, opts) {
@@ -607,7 +652,11 @@ function foldResponses(body, opts, emergency) {
   const lossless = opts.digest === "lossless"
   const archiveItem = lossless
     ? buildResponsesArchiveItem(foldedItems)
-    : { type: "message", role: "user", content: [{ type: "input_text", text: buildResponsesDigest(foldedItems, meta, opts) }] }
+    : {
+        type: "message",
+        role: "user",
+        content: [{ type: "input_text", text: renderDigest(collectResponsesContext(foldedItems), meta, opts) }],
+      }
   // 无损模式整段都进了归档，不需要再单独保留认不出的 item（否则会重复一份）。
   const retained = lossless ? [] : foldedItems.filter((item) => !isKnownResponsesItem(item))
   const next = {
@@ -677,12 +726,13 @@ function debugLog(opts, message) {
 }
 
 // 出网关前的请求体处理：协议改写 + 轮次折叠，只解析一次。
+// 传入请求头时还会识别 Codex 摘要任务，直接返回本地 Response。
 // 解析失败、非对话请求体、以及没触发折叠的 chat 请求体都原样返回（字节不变）。
 // emergency：网关已判轮数超限，只保留最近 emergencyKeepTurns 轮。
 //
 // log 打开时**每条路径**都打一行（解析失败、已关闭、未识别形态也算）：
 // 一行都没有就说明请求根本没走本插件的 loader.fetch，而不是计数或阈值的问题。
-function prepareRequestBody(text, opts, emergency = false) {
+function prepareRequestBody(text, opts, emergency = false, headers) {
   let body
   try {
     body = JSON.parse(text)
@@ -695,8 +745,16 @@ function prepareRequestBody(text, opts, emergency = false) {
     return text
   }
 
+  if (opts.enabled && headers && isCompactionRequest(body, headers)) {
+    // 最后一项是宿主的摘要指令。先汇总完整历史，避免先折叠造成二次截断。
+    const history = body.input.slice(0, -1)
+    const summary = buildCompactionSummary(history, opts.maxDigestChars)
+    debugLog(opts, `Codex 本地压缩：${history.length} 项 → ${summary.length} 字符`)
+    return compactionResponse(body, summary)
+  }
+
   const isResponses = "input" in body
-  if (isResponses) normalizeResponsesObject(body)
+  if (isResponses) normalizeResponsesObject(body, opts.enabled)
   // 没折叠时的返回值：Responses 形态要带上协议改写，chat 形态保持原文字节。
   const unchanged = () => (isResponses ? JSON.stringify(body) : text)
 
@@ -991,15 +1049,14 @@ export const PirtenPlugin = async (input, options) => {
             headers.set("user-agent", sentUa)
 
             let body = init?.body
-            // 无 body 的请求（GET 等）没有可重放内容，403 回退也要能重试。
-            let replayable = body == null
             let requestText = null
             const bodyIsText = typeof body === "string"
             if (body != null && !headers.get("content-type")?.includes("multipart")) {
               const text = bodyIsText ? body : new TextDecoder().decode(body)
-              requestText = prepareRequestBody(text, turnGuard)
+              const prepared = prepareRequestBody(text, turnGuard, false, headers)
+              if (prepared instanceof Response) return prepared
+              requestText = prepared
               body = encodeBody(requestText, bodyIsText)
-              replayable = true
             }
 
             let res = await fetch(input, { ...init, headers, body })

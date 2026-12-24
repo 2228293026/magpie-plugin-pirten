@@ -14,8 +14,8 @@
       <div class="hero-text">
         <h1>Pirten 百轮守护 <span id="status-pill" class="pill">已启用</span></h1>
         <p class="subtitle">
-          Pirten 单会话最多 100 轮。插件会在请求发出前折叠较早历史，保留最近对话；
-          客户端本地历史一个字节都不动。
+          Pirten 单会话最多 100 轮。插件会在发送前折叠较早历史，保留最近对话。
+          Codex 手动或自动压缩时，插件在本地生成交接摘要，供后续对话使用。
         </p>
       </div>
       <label class="switch">
@@ -91,7 +91,7 @@
         <div class="field">
           <label for="max-digest">摘要长度上限（2000–60000）</label>
           <input type="number" id="max-digest" min="2000" max="60000" step="500" value="18000">
-          <p class="hint">无损归档不受这个上限约束。</p>
+          <p class="hint">适用于轮次摘要和 Codex 上下文压缩。选择无损归档时，Codex 压缩仍会生成有损摘要。</p>
         </div>
       </div>
 

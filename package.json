@@ -6,6 +6,7 @@
   "main": "./index.mjs",
   "files": [
     "index.mjs",
+    "compaction.mjs",
     "opencode-config.mjs",
     "README.md",
     "LICENSE",

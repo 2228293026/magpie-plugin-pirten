@@ -2,6 +2,7 @@
 export const BASE_URL = "https://free.pirten.com/v1"
 export const DEFAULT_USER_AGENT = "opencode/2.5.1"
 const FALLBACK = { context: 128000, output: 32768 }
+const ASTRA_REASONING_LEVELS = ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"]
 
 const MODEL_ID = /^[A-Za-z0-9][A-Za-z0-9._:/@-]*$/
 const NON_TEXT_MODEL = /^(?:gpt-image|dall-e|text-embedding|embedding|whisper|tts|sora|omni-moderation)(?:-|$)/i
@@ -60,6 +61,10 @@ export function modelCatalog(rows, modelLimits = {}, templateModels = {}) {
     const variants = (templateLevels.length ? templateLevels : levels).filter(
       (v) => typeof v === "string" && /^[a-z][a-z0-9_-]{0,31}$/i.test(v) && !Object.hasOwn(Object.prototype, v),
     )
+    // Pirten 的 /models 可能只给出 Astra 的名称，Magpie 的插件默认档位会漏掉持续模式。
+    if (id === "gpt-6.3-astra" && row?.reasoning !== false && !variants.length) {
+      variants.push(...ASTRA_REASONING_LEVELS)
+    }
     const input = Array.isArray(row?.modalities?.input)
       ? row.modalities.input.filter((value) => ["text", "image", "pdf", "audio", "video"].includes(value))
       : []
