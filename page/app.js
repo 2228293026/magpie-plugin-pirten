@@ -1,4 +1,4 @@
-// 星驰轮次守护设置页。宿主通过 _magpie/bridge.js 注入全局 magpie：
+// Pirten 百轮守护设置页。宿主通过 _magpie/bridge.js 注入全局 magpie：
 //   await magpie.ready
 //   magpie.options.get()  → 当前整包选项
 //   magpie.options.set(整包)
@@ -166,7 +166,7 @@ async function init() {
 }
 
 // 纯函数挂在全局上给测试用；页面本身只跑 init。
-globalThis.__xingchiTurnGuardPage = { DEFAULTS, clampInt, normalizeTurnGuard, toFormValues, mergeOptions }
+globalThis.__pirtenTurnGuardPage = { DEFAULTS, clampInt, normalizeTurnGuard, toFormValues, mergeOptions }
 
 if (typeof document !== "undefined") {
   void init().catch((err) => toast(`页面初始化失败：${err?.message ?? err}`))

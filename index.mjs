@@ -1,158 +1,21 @@
-// magpie / OpenCode provider plugin: 星驰 (api.xingchiapi.com)
+// magpie / OpenCode provider plugin: Pirten (free.pirten.com)
 //
-// 三个网关特性必须在这里处理：
-//
-// 1) UA 白名单：网关按 User-Agent 的第一段（"/" 之前）判定客户端，只放行
-//    真实的编程客户端。实测规则：
-//      - 只看第一段，版本号不参与校验（opencode/任意版本都放行，zzz/ 拒绝）；
-//      - 大小写不敏感（OPENCODE/1.0 与 opencode/1.0 都放行）；
-//      - 必须是 "<token>/..." 的形式，单独的 "opencode" 被拒。
-//    网关自报的支持列表（Codex、Kilo、Roo、Copilot、Grok 等）与实际放行集
-//    不一致——codex_cli_rs、kilo、roo、copilot、grok-cli 实测都被 403 拒绝。
-//    Bun 默认发 "Bun/x.y.z"，不在名单里，会被 client_not_allowed 拒绝。
-//    所以每次请求优先原样带上游 agent 的真实 UA（插件 config 钩子打开
-//    passthrough，让 Magpie 把 agent 的请求头透传给 fetch）；拿不到真实 UA
-//    （例如 Magpie 翻译请求时写成 magpie/<版本>）或真实 UA 被 403 client_not_allowed
-//    拒绝时，再按原先逻辑回退到 options.userAgent / 默认 UA。
-//
-// 2) 协议：网关不支持 Responses 的 store / previous_response_id 链式
-//    （previous_response_id is not available for this user），并且会把
-//    input 数组里的 system / developer 角色丢掉——只发这些角色时上游会报
-//    "One of input or previous_response_id ... must be provided"。
-//    因此这里强制 store:false、删掉 previous_response_id，并把 system/developer
-//    消息提升成 instructions。
-//
-// 3) 轮次上限：网关按请求体里连续的模型输出块计数，满 100 轮直接 400。
-//    每轮全量回放（store:false）意味着请求体里带着整段历史，所以在 fetch 里
-//    把超阈值的早期轮次折叠成摘要；网关仍判超限时紧急折叠并重试一次。
-//    详见下面「轮次上限」一节。
+// Pirten 是 OpenAI Responses 兼容接口。客户端请求使用全量历史回放；在超过
+// 100 轮之前压缩旧历史，避免命中网关的会话轮数硬限制。
 
 import { BASE_URL, DEFAULT_USER_AGENT, fetchModelRows, modelCatalog } from "./opencode-config.mjs"
-import { createTemplateLoader } from "./xingchi-template.mjs"
 
-const PROVIDER = "xingchi"
+// Pirten provider plugin.
+const PROVIDER = "pirten"
 
-// 网关放行的客户端 token（UA 的 "<token>/" 位置，实测）。
-const ALLOWED_UA_TOKENS = new Set([
-  "claude-cli",
-  "claude-code",
-  "opencode",
-  "omp",
-  "pi",
-  "cline",
-  "cursor",
-  "trae",
-  "qoder",
-  "minis",
-  "zcode",
-  "hermes",
-  "hermes-agent",
-  "workbuddy",
-  "deepseek-harness",
-  "kilo-code",
-  "roo-code",
-])
+// Pirten 不要求特殊客户端白名单；透传真实 User-Agent 即可。
+const DEFAULT_UA = DEFAULT_USER_AGENT
 
-// 真实客户端的 User-Agent 预设：客户端名与版本格式都取自客户端本身。
-// 版本要跟着网关的白名单走（实测 2026-12-16）：OpenCode 要求 ≥2.5.1（2.4.0/2.4.5/2.5.0
-// 及所有 1.x 被 403），omp 要求 ≥19.0.0（18.x 被 403）；默认值由 opencode-config.mjs 提供
-// （当前 2.5.1）。claude 预设保留但当前会被网关拒绝（不支持 Claude Code 跨协议），选中后由 403 回退兜住。
-const UA_PRESETS = {
-  opencode: DEFAULT_USER_AGENT,
-  claude: "claude-cli/2.1.327 (external, cli)",
-  cline: "Cline/3.0.74",
-  cursor: "Cursor/1.0.3",
-  omp: "omp/19.7.0",
-  pi: "pi/1.5.2 (darwin; node; arm64)",
-  kilo: "kilo-code/7.8.27",
-  roo: "Roo-Code/3.0.0",
-}
-
-// 网关按"客户端名 + 版本"放行，Claude Code 跨协议一律拒。版本下限取实测放行的最低版本：
-// OpenCode 2.5.1，omp 19.0.0。
-const OPENCODE_MIN_VERSION = [2, 5, 1]
-const OMP_MIN_VERSION = [19, 0, 0]
-const CROSS_PROTOCOL_TOKENS = new Set(["claude-cli", "claude-code"])
-
-function uaVersionParts(ua) {
-  const slash = String(ua ?? "").indexOf("/")
-  if (slash < 0) return null
-  const match = /^(\d+)\.(\d+)\.(\d+)/.exec(String(ua).slice(slash + 1).trim())
-  return match ? [Number(match[1]), Number(match[2]), Number(match[3])] : null
-}
-
-function versionAtLeast(parts, min) {
-  if (!parts) return false
-  for (let i = 0; i < 3; i++) {
-    if (parts[i] !== min[i]) return parts[i] > min[i]
-  }
-  return true
-}
-
-const DEFAULT_UA_KEY = "opencode"
-const DEFAULT_UA = UA_PRESETS[DEFAULT_UA_KEY]
-
-function uaToken(ua) {
-  if (!ua) return null
-  const slash = ua.indexOf("/")
-  if (slash <= 0) return null
-  return ua.slice(0, slash).trim().toLowerCase()
-}
-
-// options.userAgent 可以是预设名（opencode / claude / cline / cursor / omp /
-// pi / kilo / roo），也可以是完整的 UA 字符串（"claude-cli/2.1.327 (external, cli)"）。
 function resolveUserAgent(option) {
-  if (!option) return null
-  const preset = UA_PRESETS[String(option).trim().toLowerCase()]
-  if (preset) return preset
-  return uaToken(option) ? String(option) : null
+  return typeof option === "string" && option.trim() ? option.trim() : null
 }
-
-// 网关放不放行这条 UA：客户端名在白名单里、版本够新、不是跨协议调用。
-function isAcceptableUserAgent(ua) {
-  const token = uaToken(ua)
-  if (!token || !ALLOWED_UA_TOKENS.has(token)) return false
-  if (CROSS_PROTOCOL_TOKENS.has(token)) return false
-  if (token === "opencode") return versionAtLeast(uaVersionParts(ua), OPENCODE_MIN_VERSION)
-  if (token === "omp") return versionAtLeast(uaVersionParts(ua), OMP_MIN_VERSION)
-  return true
-}
-
 function pickUserAgent(current, override) {
-  // 显式配置的 UA 一定用（被拒了有 403 回退兜底）。
-  if (override && uaToken(override)) return override
-  if (isAcceptableUserAgent(current)) return current
-  return DEFAULT_UA
-}
-
-// 客户端请求里的真实 UA；Magpie 翻译请求或自己构造请求时会写成 magpie/<版本>，
-// 这时拿不到客户端真实 UA，返回 null。
-function clientUserAgent(ua) {
-  if (!ua) return null
-  const value = String(ua).trim()
-  if (!value || uaToken(value) === "magpie") return null
-  return value
-}
-
-// 真实 UA 用不了时按原先逻辑回退：先显式配置的 userAgent（预设或完整字符串），
-// 再默认 UA，去重且不重复当前已试过的值。
-function fallbackUserAgents(current, override) {
-  const out = []
-  for (const candidate of [pickUserAgent(null, override), DEFAULT_UA]) {
-    if (!candidate || candidate === current || out.includes(candidate)) continue
-    out.push(candidate)
-  }
-  return out
-}
-
-// 网关用 403 + client_not_allowed 拒绝 UA；其他 403（例如 batch_processing_not_allowed）不回退。
-async function isClientNotAllowedResponse(res) {
-  if (res.status !== 403) return false
-  try {
-    return (await res.clone().text()).includes("client_not_allowed")
-  } catch {
-    return false
-  }
+  return override || (typeof current === "string" && current.trim()) || DEFAULT_UA
 }
 
 function itemText(item) {
@@ -810,7 +673,7 @@ function foldBody(body, opts, emergency) {
 }
 
 function debugLog(opts, message) {
-  if (opts.log) console.log(`[xingchi turn-guard] ${message}`)
+  if (opts.log) console.log(`[pirten turn-guard] ${message}`)
 }
 
 // 出网关前的请求体处理：协议改写 + 轮次折叠，只解析一次。
@@ -961,7 +824,7 @@ async function handleTurnLimit(res, { input, init, headers, requestText, bodyIsT
 // 表示"这次没测出来"，调用方应保留原值而不是当成 false。
 async function probeToolSupport(baseUrl, key, model, ua) {
   try {
-    const res = await fetch(`${baseUrl}/responses`, {
+    const res = await fetch(`${baseUrl.replace(/\/+$/, "")}/responses`, {
       method: "POST",
       headers: {
         authorization: `Bearer ${key}`,
@@ -1043,280 +906,28 @@ async function mapWithLimit(items, limit, fn) {
   await Promise.all(workers)
 }
 
-// ── 每日签到（面板 JWT）────────────────────────────────────────────────────
-// 签到接口在面板 /api/v1/user/checkin 下，鉴权走网页登录的 JWT；拿 API key 调会被判
-// INVALID_TOKEN（实测）。宿主每个北京日为每个已登录账号调一次 auth.checkin。
-
-const PANEL_TIMEOUT_MS = 10000
-
-function panelBaseFrom(baseUrl) {
-  const trimmed = String(baseUrl ?? "").replace(/\/+$/, "")
-  return trimmed.endsWith("/v1") ? trimmed.slice(0, -3) : trimmed
-}
-
-function panelTokenOf(auth) {
-  return String(auth?.panelToken ?? auth?.metadata?.panelToken ?? auth?.metadata?.accessToken ?? "").trim()
-}
-
-function panelRefreshTokenOf(auth) {
-  return String(auth?.refresh ?? auth?.metadata?.refreshToken ?? "").trim()
-}
-
-// 面板响应是 {code, message, reason, data} 包一层；code 为 0 或缺省才算成功。
-async function panelRequest(panelBase, path, { token, method = "GET", body, ua } = {}) {
-  const headers = { accept: "application/json" }
-  if (token) headers.authorization = `Bearer ${token}`
-  if (ua) headers["user-agent"] = ua
-  if (body !== undefined) headers["content-type"] = "application/json"
-  const res = await fetch(`${panelBase}/api/v1${path}`, {
-    method,
-    headers,
-    body: body === undefined ? undefined : JSON.stringify(body),
-    credentials: "omit",
-    redirect: "error",
-    signal: AbortSignal.timeout(PANEL_TIMEOUT_MS),
-  })
-  const text = await res.text()
-  let parsed
-  try {
-    parsed = JSON.parse(text)
-  } catch {
-    parsed = undefined
-  }
-  const envelope = parsed && typeof parsed === "object" ? parsed : {}
-  return {
-    status: res.status,
-    ok: res.ok,
-    code: envelope.code,
-    data: "data" in envelope ? envelope.data : parsed,
-    reason: envelope.reason,
-    message: envelope.message,
-  }
-}
-
-function panelSucceeded(res) {
-  return res.ok && (res.code === undefined || res.code === 0)
-}
-
-async function refreshPanelSession(panelBase, refreshToken, ua) {
-  if (!refreshToken) return null
-  try {
-    const res = await panelRequest(panelBase, "/auth/refresh", { method: "POST", body: { refresh_token: refreshToken }, ua })
-    if (!panelSucceeded(res)) return null
-    const accessToken = res.data?.access_token
-    if (typeof accessToken !== "string" || !accessToken) return null
-    return { accessToken, refreshToken: res.data?.refresh_token ?? refreshToken }
-  } catch {
-    return null
-  }
-}
-
-// 续期后的令牌写回账号；宿主没给写回通道就不写，调用方不因此失败。
-async function persistPanelTokens(input, auth, next) {
-  const updated = {
-    ...auth,
-    ...(auth?.panelToken !== undefined ? { panelToken: next.accessToken } : {}),
-    ...(auth?.refresh !== undefined ? { refresh: next.refreshToken } : {}),
-    metadata: { ...(auth?.metadata ?? {}), accessToken: next.accessToken, panelToken: next.accessToken, refreshToken: next.refreshToken },
-  }
-  try {
-    if (typeof input?.client?.auth?.set === "function") {
-      await input.client.auth.set({ path: { id: PROVIDER }, body: updated })
-    } else if (typeof input?.setAuth === "function") {
-      await input.setAuth(updated)
-    } else if (typeof input?.auth?.set === "function") {
-      await input.auth.set({ path: { id: PROVIDER }, body: updated })
-    }
-  } catch {}
-}
-
-// 与网页「使用 API 密钥」相同，先定位当前 key，再看它的分组平台。
-// 不把 key 放进查询串，不把另一把 key 的分组当成当前 key；私密清单不进入公开模板缓存。
-async function findPanelKey({ panelBase, auth, ua, input }) {
-  let token = panelTokenOf(auth)
-  let renewed = false
-  const pageSize = 100
-  for (let page = 1; page <= 100; page++) {
-    const read = () => panelRequest(panelBase, `/keys?page=${page}&page_size=${pageSize}`, { token, ua })
-    let res = await read()
-    if (res.status === 401 && !renewed) {
-      renewed = true
-      const next = await refreshPanelSession(panelBase, panelRefreshTokenOf(auth), ua)
-      if (!next) throw new Error("Xingchi web session expired")
-      token = next.accessToken
-      await persistPanelTokens(input, auth, next)
-      res = await read()
-    }
-    if (!panelSucceeded(res) || !Array.isArray(res.data?.items)) {
-      throw new Error("Could not read Xingchi's API key page")
-    }
-    const key = res.data.items.find((item) => item?.key === auth.key.trim())
-    if (key) return key
-    const pages = res.data.pages
-    const lastPage = Number.isSafeInteger(pages) && pages >= 0 ? page >= pages : res.data.items.length < pageSize
-    if (lastPage) break
-  }
-  return null
-}
-
-function checkinStatusVerdict(status) {
-  if (!status || typeof status !== "object") return "invalid"
-  if (status.enabled === false) return "inactive"
-  if (status.claimed_today === true || status.checked_in === true || status.can_checkin === false) return "done"
-  return "claim"
-}
-
-function alreadyClaimed(reason, message) {
-  return reason === "CHECKIN_ALREADY_CLAIMED" || /已签|already/i.test(String(message ?? ""))
-}
-
-// 查状态 → 没签就领 → 映射成宿主要的 outcome（inactive / done / claimed / failed）。
-async function runPanelCheckin({ panelBase, ua, auth, input }) {
-  let token = panelTokenOf(auth)
-  if (!token) return { outcome: "inactive", message: "该账号没有网页令牌，无法签到：请用「Xingchi 网页令牌」方式登录" }
-
-  const read = () => panelRequest(panelBase, "/user/checkin", { token, ua })
-  let state
-  try {
-    state = await read()
-  } catch (err) {
-    return { outcome: "failed", message: `无法访问面板：${err?.message ?? err}` }
-  }
-  if (state.status === 401) {
-    const renewed = await refreshPanelSession(panelBase, panelRefreshTokenOf(auth), ua)
-    if (!renewed) return { outcome: "failed", message: "网页会话已过期且无法续期，请重新登录（magpie plugin login xingchi）" }
-    token = renewed.accessToken
-    await persistPanelTokens(input, auth, renewed)
-    try {
-      state = await read()
-    } catch (err) {
-      return { outcome: "failed", message: `无法访问面板：${err?.message ?? err}` }
-    }
-  }
-  if (!panelSucceeded(state)) return { outcome: "failed", message: `读取签到状态失败：${state.message ?? `HTTP ${state.status}`}` }
-
-  const status = state.data && typeof state.data === "object" ? state.data : {}
-  const verdict = checkinStatusVerdict(status)
-  if (verdict === "invalid") return { outcome: "failed", message: "签到状态返回异常" }
-  if (verdict === "inactive") return { outcome: "inactive", message: "站点当前没有开启每日签到活动" }
-  if (verdict === "done") {
-    const total = typeof status.total_count === "number" ? status.total_count : undefined
-    return {
-      outcome: "done",
-      ...(typeof status.streak === "number" ? { streak: status.streak } : {}),
-      message: `今天已签到${total ? `，累计 ${total} 次` : ""}`,
-    }
-  }
-
-  let claim
-  try {
-    claim = await panelRequest(panelBase, "/user/checkin", { method: "POST", token, ua })
-  } catch (err) {
-    return { outcome: "failed", message: `无法访问面板：${err?.message ?? err}` }
-  }
-  if (alreadyClaimed(claim.reason, claim.message)) return { outcome: "done", message: "今天已经签过到了" }
-  if (!panelSucceeded(claim)) return { outcome: "failed", message: `签到失败：${claim.message ?? `HTTP ${claim.status}`}` }
-
-  const amount = Number(claim.data?.amount ?? status.amount)
-  const result = {
-    outcome: "claimed",
-    ...(Number.isFinite(amount) ? { credit: amount } : {}),
-    message: `签到成功，获得 ${Number.isFinite(amount) ? amount : 0} 额度`,
-  }
-  if (typeof status.next_claim_at === "string" && status.next_claim_at) result.until = status.next_claim_at
-  return result
-}
-
-// 账号标识：面板 /auth/me 不给 email 时用令牌指纹（只留前 16 位十六进制，不存令牌本身），
-// 同一令牌重登得到同一个 id，多账号不会撞在一起。
-async function tokenFingerprintId(token) {
-  try {
-    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(String(token)))
-    const hex = [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("")
-    return `token-${hex.slice(0, 16)}`
-  } catch {
-    return undefined
-  }
-}
-
-// 网页会话保存在账号的 localStorage 令牌里，用于读取当前 API key 对应的密钥脚本；API key 用于实际请求。
-function tokenLoginMethod({ panelBase, ua }) {
-  return {
-    type: "api",
-    label: "Xingchi 网页令牌（可自动签到）",
-    prompts: [
-      { type: "password", key: "accessToken", message: "网页 access_token", placeholder: "localStorage 的 auth_token" },
-      { type: "password", key: "refreshToken", message: "refresh_token（可选，用于自动续期）", placeholder: "localStorage 的 refresh_token" },
-      { type: "password", key: "apiKey", message: "API key（发请求用，必填）", placeholder: "sk-…" },
-    ],
-    async authorize(inputs) {
-      const accessToken = String(inputs?.accessToken ?? "").trim()
-      const refreshToken = String(inputs?.refreshToken ?? "").trim()
-      const key = String(inputs?.apiKey ?? "").trim()
-      if (!accessToken) return { type: "failed", error: "缺少 access_token" }
-      if (!key) return { type: "failed", error: "缺少 API key（签到用网页令牌，发请求用 API key）" }
-
-      let email
-      try {
-        const me = await panelRequest(panelBase, "/auth/me", { token: accessToken, ua })
-        if (!panelSucceeded(me)) return { type: "failed", error: `网页令牌无效：${me.message ?? `HTTP ${me.status}`}` }
-        email = typeof me.data?.email === "string" ? me.data.email : undefined
-      } catch (err) {
-        return { type: "failed", error: `无法访问面板：${err?.message ?? err}` }
-      }
-
-      const accountId = email ?? (await tokenFingerprintId(accessToken))
-      return {
-        type: "success",
-        key,
-        ...(accountId ? { accountId } : {}),
-        metadata: { ...(email ? { email } : {}), accessToken, panelToken: accessToken, refreshToken },
-      }
-    },
-  }
-}
-
 export const _internal = {
   normalizeResponsesBody,
-  pickUserAgent,
-  resolveUserAgent,
-  clientUserAgent,
-  fallbackUserAgents,
-  uaToken,
-  probeToolSupport,
-  mapWithLimit,
-  ALLOWED_UA_TOKENS,
-  UA_PRESETS,
-  DEFAULT_UA,
   prepareRequestBody,
   resolveTurnGuard,
-  segmentTurns,
   TURN_GUARD_DEFAULTS,
-  TURN_LIMIT_RE,
-  conversationKey,
-  markEscalated,
-  resetEscalations,
 }
 
-export const XingchiPlugin = async (input, options) => {
-  const baseUrl = options?.baseUrl ?? BASE_URL
-  // options.userAgent：预设名或完整 UA 字符串，作为拿不到真实 UA 或真实 UA
-  // 被拒时的回退值；请求里能拿到的客户端真实 UA 总是优先原样发送。
+// Public exports for Magpie provider discovery.
+export const PirtenPlugin = async (input, options) => {
+  const baseUrl = (options?.baseUrl ?? BASE_URL).replace(/\/+$/, "")
+  // options.userAgent 可覆盖出站 User-Agent；默认使用一个兼容的 OpenCode 身份。
   const userAgent = resolveUserAgent(options?.userAgent)
   // options.turnGuard：false 关闭轮次折叠；对象覆盖阈值等参数（见 README）。
   const turnGuard = resolveTurnGuard(options?.turnGuard)
   const modelLimits = options?.modelLimits
-  const loadTemplate = createTemplateLoader()
-  const panelBase = panelBaseFrom(baseUrl)
-  // options.checkinEnabled：false 时宿主调签到直接返回 inactive，不发请求。
-  const checkinEnabled = options?.checkinEnabled !== false
 
   return {
     config: async (cfg) => {
       cfg.provider ??= {}
-      // 此钩子也会在宿主加载其他插件时运行；等到列出星驰模型时才联网。
+      // 此钩子也会在宿主加载其他插件时运行；等到列出 Pirten 模型时才联网。
       cfg.provider[PROVIDER] ??= {
-        name: "星驰 Xingchi",
+        name: "Pirten Free API",
         npm: "@ai-sdk/openai", // OpenAI Responses
         api: baseUrl,
         models: {},
@@ -1328,14 +939,8 @@ export const XingchiPlugin = async (input, options) => {
     auth: {
       provider: PROVIDER,
       methods: [
-        { type: "api", label: "Xingchi API key", placeholder: "sk-…" },
-        tokenLoginMethod({ panelBase, ua: pickUserAgent(null, userAgent) }),
+        { type: "api", label: "Pirten API key", placeholder: "sk-…" },
       ],
-      // 每日签到：宿主每个北京日调一次。只有带网页令牌的账号能签。
-      async checkin(getAuth) {
-        if (!checkinEnabled) return { outcome: "inactive", message: "已在插件选项里关闭自动签到（checkinEnabled=false）" }
-        return runPanelCheckin({ panelBase, ua: pickUserAgent(null, userAgent), auth: await getAuth(), input })
-      },
       // 网关额度：/v1/usage 返回 quota {limit, used, remaining, unit}
       async usage(getAuth) {
         const auth = await getAuth()
@@ -1344,7 +949,7 @@ export const XingchiPlugin = async (input, options) => {
           const res = await fetch(`${baseUrl}/usage`, {
             headers: { authorization: `Bearer ${auth.key}`, "user-agent": pickUserAgent(null, userAgent) },
           })
-          if (!res.ok) return { error: `星驰 answered ${res.status}`, windows: [] }
+          if (!res.ok) return { error: `Pirten answered ${res.status}`, windows: [] }
           const u = await res.json()
           const quota = u?.quota ?? {}
           const limit = Number(quota.limit)
@@ -1380,12 +985,9 @@ export const XingchiPlugin = async (input, options) => {
             let headers = new Headers(init?.headers)
             if (!headers.get("authorization")) headers.set("authorization", `Bearer ${auth.key}`)
 
-            // 客户端真实 UA 优先原样透传；已知会被网关拒的（旧 OpenCode、Claude Code、
-            // 不在白名单的客户端）先用规则挡掉，不白吃一次 403；拿不到真实 UA（Magpie
-            // 翻译时写成 magpie/<版本>，或客户端没带 UA）时同样走配置 UA / 默认 UA。
+            // Preserve the client's actual User-Agent when present; otherwise use the configured fallback.
             const incomingUa = headers.get("user-agent")
-            const realUa = clientUserAgent(incomingUa)
-            let sentUa = realUa && isAcceptableUserAgent(realUa) ? realUa : pickUserAgent(null, userAgent)
+            let sentUa = incomingUa && !/^magpie\//i.test(incomingUa) ? incomingUa : pickUserAgent(null, userAgent)
             headers.set("user-agent", sentUa)
 
             let body = init?.body
@@ -1402,18 +1004,6 @@ export const XingchiPlugin = async (input, options) => {
 
             let res = await fetch(input, { ...init, headers, body })
 
-            // 真实 UA 被网关拒绝时，按原先逻辑回退到配置的 UA、再回退默认 UA。
-            if (res.status === 403 && replayable && (await isClientNotAllowedResponse(res))) {
-              for (const fallbackUa of fallbackUserAgents(sentUa, userAgent)) {
-                const retryHeaders = new Headers(headers)
-                retryHeaders.set("user-agent", fallbackUa)
-                headers = retryHeaders
-                sentUa = fallbackUa
-                res = await fetch(input, { ...init, headers, body })
-                if (!(await isClientNotAllowedResponse(res))) break
-              }
-            }
-
             // 网关判轮数超限：紧急折叠重试，仍超限就交回宿主压缩（见 handleTurnLimit）。
             const turnLimited = await handleTurnLimit(res, { input, init, headers, requestText, bodyIsText, turnGuard })
             return turnLimited ?? res
@@ -1424,73 +1014,19 @@ export const XingchiPlugin = async (input, options) => {
 
     provider: {
       id: PROVIDER,
-      async models(provider, { auth, refresh = false } = {}) {
+      async models(provider, { auth } = {}) {
         if (auth?.type !== "api" || !auth.key) return provider.models
         const ua = pickUserAgent(null, userAgent)
         let data
-        let templateModels
-        let fromKeyScript = false
-        let templateAttempted = false
-
-        // 通过网页会话登录时，以当前 key 的「使用 API 密钥 → OpenCode」脚本为准，
-        // 不再让 /v1/models 的短清单把脚本里的模型裁掉。本站脚本按分组平台生成。
-        if (panelTokenOf(auth)) {
-          try {
-            const key = await findPanelKey({ panelBase, auth, ua, input })
-            if (key?.group?.platform === "openai" && key.group.claude_code_only !== true) {
-              templateAttempted = true
-              templateModels = await loadTemplate(refresh)
-              data = Object.keys(templateModels)
-              fromKeyScript = true
-            } else {
-              console.warn("[xingchi] 网页未找到当前 API key 的 OpenAI 使用脚本，退回 /v1/models。")
-            }
-          } catch {
-            console.warn("[xingchi] 无法读取当前 API key 的网页使用脚本，退回 /v1/models；请检查网页会话。")
-          }
+        try {
+          data = await fetchModelRows(auth.key, { baseUrl, ua })
+        } catch {
+          return provider.models
         }
-
-        // 没有网页会话、匹配不到当前 key 或脚本读取失败时，保持原来的清单逻辑。
-        if (!fromKeyScript) {
-          try {
-            data = await fetchModelRows(auth.key, { baseUrl, ua })
-          } catch {
-            return provider.models
-          }
-          if (!templateAttempted) {
-            try {
-              templateModels = await loadTemplate(refresh)
-            } catch {
-              console.warn("[xingchi] 无法读取星驰 OpenCode 模板，暂用网关提供的规格或保守默认值。")
-            }
-          }
-        }
-        const out = modelCatalog(data, modelLimits, templateModels)
-
-        // 逐个实测工具调用能力（缓存 6 小时）。探测失败就保持原值。
-        // 探测是真请求，一次最多几个并发，别把网关打出限流。
-        await mapWithLimit(Object.keys(out), 4, async (id) => {
-          const cached = cachedProbe(baseUrl, auth.key, id)
-          if (cached !== undefined) {
-            out[id].tool_call = cached
-            return
-          }
-          const probed = await probeToolSupport(baseUrl, auth.key, id, ua)
-          if (probed === null) return
-          rememberProbe(baseUrl, auth.key, id, probed)
-          out[id].tool_call = probed
-        })
-
-        // 可选展示模板中其他型号。只探测清单确认的模型，避免为未开通的型号发请求。
-        if (!fromKeyScript && options?.includeTemplateModels === true && templateModels) {
-          const listed = new Set(data.map((row) => typeof row === "string" ? row : row?.id))
-          const extra = Object.keys(templateModels).filter((id) => !listed.has(id))
-          for (const model of Object.values(modelCatalog(extra, modelLimits, templateModels))) {
-            out[model.id] = { ...model, name: `${model.name}（仅模板）`, tag: "当前 key 未列出" }
-          }
-        }
-        return out
+        return modelCatalog(data, modelLimits)
       },
     },
   }
 }
+
+// Backward-compatible alias for upstream integrations.

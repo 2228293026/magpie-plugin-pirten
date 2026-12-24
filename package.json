@@ -1,44 +1,58 @@
 {
-  "name": "magpie-plugin-xingchi",
-  "version": "0.2.1",
-  "description": "magpie provider plugin: 星驰 (api.xingchiapi.com) OpenAI Responses 网关",
+  "name": "magpie-plugin-pirten",
+  "version": "1.0.0",
+  "description": "Magpie provider plugin for Pirten OpenAI Responses API with a 100-turn guard.",
   "type": "module",
   "main": "./index.mjs",
-  "files": ["index.mjs", "opencode-config.mjs", "xingchi-template.mjs", "README.md", "LICENSE", "icon.svg", "page/index.html", "page/app.js", "page/style.css", "scripts/export-opencode-config.mjs"],
-  "keywords": ["opencode", "opencode-plugin", "magpie", "xingchi", "provider", "magpie-plugin"],
-  "license": "MIT",
-  "dependencies": {
-    "acorn": "^8.19.2",
-    "acorn-walk": "^8.3.5"
+  "files": [
+    "index.mjs",
+    "opencode-config.mjs",
+    "README.md",
+    "LICENSE",
+    "icon.svg",
+    "page/index.html",
+    "page/app.js",
+    "page/style.css"
+  ],
+  "scripts": {
+    "test": "node --test test/pirten.test.mjs"
   },
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "magpie",
+    "pirten",
+    "provider",
+    "magpie-plugin",
+    "turn-guard"
+  ],
+  "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/postdare/magpie-plugin-xingchi.git"
+    "url": "git+https://github.com/2228293026/magpie-plugin-pirten.git"
   },
   "bugs": {
-    "url": "https://github.com/postdare/magpie-plugin-xingchi/issues"
+    "url": "https://github.com/2228293026/magpie-plugin-pirten/issues"
   },
-  "homepage": "https://github.com/postdare/magpie-plugin-xingchi#readme",
+  "homepage": "https://github.com/2228293026/magpie-plugin-pirten#readme",
   "magpie": {
-    "icon": "https://raw.githubusercontent.com/postdare/magpie-plugin-xingchi/main/icon.svg",
-    "name": "星驰 Xingchi",
+    "icon": "https://raw.githubusercontent.com/2228293026/magpie-plugin-pirten/main/icon.svg",
+    "name": "Pirten Free API",
     "summary": {
-      "en": "Xingchi (api.xingchiapi.com) OpenAI Responses gateway for coding agents.",
-      "zh": "星驰（api.xingchiapi.com）OpenAI Responses 网关，供编程客户端使用。"
+      "en": "Pirten OpenAI Responses API with a configurable 100-turn conversation guard.",
+      "zh": "Pirten OpenAI Responses API，带可配置的百轮会话守护。"
     },
     "maxConcurrency": 4,
     "page": {
-      "title": "Xingchi Turn Guard",
+      "title": "Pirten Turn Guard",
       "titles": {
-        "zh": "星驰轮次守护",
-        "zh-TW": "星馳輪次守護"
+        "zh": "Pirten 百轮守护",
+        "zh-TW": "Pirten 百輪守護"
       },
       "file": "page/index.html",
       "icon": "icon.svg"
     },
     "options": {
-      "checkinEnabled": true,
-      "includeTemplateModels": false,
       "modelLimits": {},
       "turnGuard": {
         "enabled": true,

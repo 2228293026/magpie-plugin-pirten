@@ -2,7 +2,7 @@ import { expect, test } from "bun:test"
 import { _internal } from "../index.mjs"
 import "../page/app.js"
 
-const { DEFAULTS, normalizeTurnGuard, toFormValues, mergeOptions } = globalThis.__xingchiTurnGuardPage
+const { DEFAULTS, normalizeTurnGuard, toFormValues, mergeOptions } = globalThis.__pirtenTurnGuardPage
 const manifest = JSON.parse(await Bun.file(new URL("../package.json", import.meta.url)).text())
 
 test("页面默认值与插件、manifest 三处一致", () => {

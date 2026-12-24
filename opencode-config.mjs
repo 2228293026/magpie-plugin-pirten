@@ -1,7 +1,5 @@
-import { fetchXingchiOpenCodeModels } from "./xingchi-template.mjs"
-
-export const BASE_URL = "https://api.xingchiapi.com/v1"
-// 星驰现在只放行较新的 OpenCode（实测 2026-12-16：2.5.1 起放行，2.4.0/2.4.5/2.5.0 被 403）。
+// Pirten is a standard OpenAI Responses-compatible endpoint.
+export const BASE_URL = "https://free.pirten.com/v1"
 export const DEFAULT_USER_AGENT = "opencode/2.5.1"
 const FALLBACK = { context: 128000, output: 32768 }
 
@@ -46,7 +44,7 @@ function modelLimit(id, override = {}, defaults) {
 
 // Magpie 和直连导出共用过滤、去重、限额和推理档位；只在 Magpie 侧探测工具。
 export function modelCatalog(rows, modelLimits = {}, templateModels = {}) {
-  if (!Array.isArray(rows)) throw new Error("Xingchi returned an invalid model list")
+  if (!Array.isArray(rows)) throw new Error("Pirten returned an invalid model list")
   if (!modelLimits || typeof modelLimits !== "object" || Array.isArray(modelLimits)) {
     throw new Error("modelLimits must be an object keyed by model ID")
   }
@@ -94,16 +92,16 @@ export function buildOpenCodeConfig(rows, { modelLimits, templateModels = {} } =
     }
   }
   const ids = Object.keys(models)
-  if (!ids.length) throw new Error("This API key has no usable text models in its Xingchi account group")
+  if (!ids.length) throw new Error("This API key has no usable text models in Pirten")
 
   return {
     $schema: "https://opencode.ai/config.json",
-    model: `xingchi/${ids[0]}`,
+    model: `pirten/${ids[0]}`,
     providers: {
-      xingchi: {
-        name: "星驰 Xingchi",
+      pirten: {
+        name: "Pirten Free API",
         package: "@opencode/ai/providers/openai/responses",
-        env: ["XINGCHI_API_KEY"],
+        env: ["PIRTEN_API_KEY"],
         settings: { baseURL: BASE_URL },
         headers: { "User-Agent": DEFAULT_USER_AGENT },
         models,
@@ -114,7 +112,7 @@ export function buildOpenCodeConfig(rows, { modelLimits, templateModels = {} } =
 
 export async function fetchModelRows(apiKey, { baseUrl = BASE_URL, ua = DEFAULT_USER_AGENT, fetchImpl = fetch } = {}) {
   if (typeof apiKey !== "string" || !/^[\x21-\x7e]+$/.test(apiKey.trim())) {
-    throw new Error("Enter a valid Xingchi API key")
+    throw new Error("Enter a valid Pirten API key")
   }
   const response = await fetchImpl(`${baseUrl.replace(/\/+$/, "")}/models`, {
     credentials: "omit",
@@ -124,29 +122,23 @@ export async function fetchModelRows(apiKey, { baseUrl = BASE_URL, ua = DEFAULT_
   })
   if (!response.ok) {
     if (response.status === 401 || response.status === 403) {
-      throw new Error(`Xingchi rejected the API key (HTTP ${response.status})`)
+      throw new Error(`Pirten rejected the API key (HTTP ${response.status})`)
     }
-    throw new Error(`Could not load Xingchi models (HTTP ${response.status})`)
+    throw new Error(`Could not load Pirten models (HTTP ${response.status})`)
   }
   let payload
   try {
     payload = await response.json()
   } catch {
-    throw new Error("Xingchi returned an invalid model-list response")
+    throw new Error("Pirten returned an invalid model-list response")
   }
-  if (!Array.isArray(payload?.data)) throw new Error("Xingchi returned an invalid model list")
+  if (!Array.isArray(payload?.data)) throw new Error("Pirten returned an invalid model list")
   return payload.data
 }
 
-export async function fetchOpenCodeConfig(apiKey, { fetchImpl, modelLimits, templateOnly = false } = {}) {
-  const rows = templateOnly ? null : await fetchModelRows(apiKey, { fetchImpl })
-  if (rows?.length === 0) throw new Error("This API key has no usable text models in its Xingchi account group")
-  let templateModels = {}
-  try {
-    templateModels = await fetchXingchiOpenCodeModels({ fetchImpl })
-  } catch (error) {
-    // --template 没有网关行可退；正常导出退回网关返回的规格。
-    if (templateOnly) throw error
-  }
-  return buildOpenCodeConfig(rows ?? Object.keys(templateModels), { modelLimits, templateModels })
+export async function fetchOpenCodeConfig(apiKey, { fetchImpl, modelLimits, templateOnly = false, baseUrl = BASE_URL } = {}) {
+  if (templateOnly) throw new Error("Pirten model specs are supplied by the models endpoint")
+  const rows = await fetchModelRows(apiKey, { fetchImpl, baseUrl })
+  if (rows.length === 0) throw new Error("This API key has no usable text models in Pirten")
+  return buildOpenCodeConfig(rows, { modelLimits })
 }

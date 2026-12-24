@@ -10,7 +10,7 @@ export function pluginModelLimits(document, pluginPath) {
   if (!Array.isArray(document?.plugins)) return {}
   const enabled = document.plugins.filter((p) => typeof p?.spec === "string" && !p.off)
   const local = enabled.find((p) => relative(pluginPath, p.spec) === "")
-  const pkg = /^(?:(?:github:|https:\/\/github\.com\/)?[\w.-]+\/|npm:)?magpie-plugin-xingchi(?:\.git)?(?:[@#].*)?$/i
+  const pkg = /^(?:(?:github:|https:\/\/github\.com\/)?[\w.-]+\/|npm:)?magpie-plugin-pirten(?:\.git)?(?:[@#].*)?$/i
   const plugin = local ?? enabled.find((p) => pkg.test(p.spec))
   return plugin?.options?.modelLimits ?? {}
 }
@@ -27,15 +27,15 @@ async function installedModelLimits() {
 }
 
 async function readApiKey() {
-  if (process.env.XINGCHI_API_KEY) return process.env.XINGCHI_API_KEY
+  if (process.env.PIRTEN_API_KEY) return process.env.PIRTEN_API_KEY
   if (!process.stdin.isTTY) {
-    throw new Error("Set XINGCHI_API_KEY or run in an interactive terminal")
+    throw new Error("Set PIRTEN_API_KEY or run in an interactive terminal")
   }
 
   // 不设置 output，终端按键交给 readline 处理，不回显密钥。
   const prompt = createInterface({ input: process.stdin, terminal: true, historySize: 0 })
   try {
-    process.stderr.write("Xingchi API key (hidden): ")
+    process.stderr.write("Pirten API key (hidden): ")
     return await new Promise((resolveKey, reject) => {
       prompt.once("line", resolveKey)
       prompt.once("close", () => reject(new Error("Canceled")))
@@ -70,8 +70,8 @@ export function parseArgs(args) {
 async function main() {
   const { help, output, templateOnly } = parseArgs(process.argv.slice(2))
   if (help) {
-    console.log("Usage: node scripts/export-opencode-config.mjs [--template] [--output opencode.xingchi.jsonc]")
-    console.log("Uses XINGCHI_API_KEY or prompts for a key. Writes OpenCode V2 JSON to stdout or a new file.")
+    console.log("Usage: node scripts/export-opencode-config.mjs [--template] [--output opencode.pirten.jsonc]")
+    console.log("Uses PIRTEN_API_KEY or prompts for a key. Writes OpenCode V2 JSON to stdout or a new file.")
     console.log("--template uses the public OpenCode template without asking for a key or checking model availability.")
     return
   }
@@ -84,7 +84,7 @@ async function main() {
   } else {
     process.stdout.write(text)
   }
-  console.error(`Exported ${Object.keys(config.providers.xingchi.models).length} models. OpenCode will use XINGCHI_API_KEY.`)
+  console.error(`Exported ${Object.keys(config.providers.pirten.models).length} models. OpenCode will use PIRTEN_API_KEY.`)
   if (templateOnly) console.error("Template only: model availability for your key has not been checked.")
 }
 
@@ -92,7 +92,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   try {
     await main()
   } catch (error) {
-    console.error(`Could not export Xingchi config: ${error.message}`)
+    console.error(`Could not export Pirten config: ${error.message}`)
     process.exitCode = 1
   }
 }
