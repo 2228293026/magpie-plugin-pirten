@@ -14,8 +14,8 @@
       <div class="hero-text">
         <h1>Pirten 百轮守护 <span id="status-pill" class="pill">已启用</span></h1>
         <p class="subtitle">
-          Pirten 单会话最多 100 轮。插件会在发送前折叠较早历史，保留最近对话。
-          Codex 手动或自动压缩时，插件在本地生成交接摘要，供后续对话使用。
+          Pirten 每个会话累计最多调用 100 次。收到次数已满的提示后，插件会把任务交接到新的 Pirten 会话并重试一次。
+          Codex 手动或自动压缩时，插件在本地生成交接摘要。
         </p>
       </div>
       <label class="switch">
@@ -25,7 +25,7 @@
     </header>
 
     <section class="card">
-      <h2>超限时怎么办</h2>
+      <h2>历史轮数超限时怎么办</h2>
       <fieldset>
         <legend class="visually-hidden">超限处理方式</legend>
         <label class="choice">
@@ -76,7 +76,7 @@
         <div class="field">
           <label for="max-turns">触发轮数（20–98）</label>
           <input type="number" id="max-turns" min="20" max="98" step="1" value="85">
-          <p class="hint">网关硬上限是 100，默认 85 留出余量。</p>
+          <p class="hint">按请求中的模型回复轮数计算，默认超过 85 轮开始折叠。</p>
         </div>
         <div class="field">
           <label for="keep-recent">保留最近轮数</label>
@@ -86,7 +86,7 @@
         <div class="field">
           <label for="emergency-keep">紧急折叠保留轮数（2–60）</label>
           <input type="number" id="emergency-keep" min="2" max="60" step="1" value="12">
-          <p class="hint">网关已经报超限时用。</p>
+          <p class="hint">紧急折叠和新会话交接时原样保留的最近轮数。</p>
         </div>
         <div class="field">
           <label for="max-digest">摘要长度上限（2000–60000）</label>

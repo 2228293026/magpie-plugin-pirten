@@ -66,14 +66,15 @@ test("folds old request history and disables Responses chaining", () => {
   assert.match(JSON.stringify(result.input), /turn-guard-checkpoint/)
 })
 
-async function testTransport(t, turnGuard) {
+async function testTransport(t, turnGuard, respond = () => Response.json({ upstream: true })) {
   const plugin = await PirtenPlugin({}, { turnGuard })
   const client = await plugin.auth.loader(async () => ({ type: "api", key: "sk-local-test" }))
   const forwarded = []
   t.mock.method(globalThis, "fetch", async (url, init) => {
     const text = typeof init.body === "string" ? init.body : new TextDecoder().decode(init.body)
-    forwarded.push(JSON.parse(text))
-    return Response.json({ upstream: true })
+    const body = JSON.parse(text)
+    forwarded.push(body)
+    return respond(body, init.headers)
   })
   function send(body, headers = {}) {
     const text = JSON.stringify(body)
@@ -88,6 +89,119 @@ async function testTransport(t, turnGuard) {
 
 const compactMetadata = { "x-codex-turn-metadata": JSON.stringify({ request_kind: "compaction" }) }
 const compactPrompt = { type: "message", role: "user", content: [{ type: "input_text", text: "Create the handoff now" }] }
+
+const sessionLimit = "Pirten Free API: 本会话累计调用已达 100 次上限，请新开会话继续（前面已合格记录不受影响） (HTTP 400, invalid_request_error)"
+
+function invalidRequest(message) {
+  return Response.json({ error: { code: "invalid_request_error", message, type: "invalid_request_error" } }, { status: 400 })
+}
+
+test("a cumulative call limit starts one new Pirten session even with short, compacted history", async (t) => {
+  const calls = []
+  const { send } = await testTransport(t, { onLimit: "compact" }, (body, headers) => {
+    calls.push({ body, headers })
+    if (headers.get("session-id") === "old") return invalidRequest(sessionLimit)
+    return Response.json({ ok: true })
+  })
+  const metadata = JSON.stringify({ session_id: "old", thread_id: "old", window_id: "old:3", turn_id: "turn-1" })
+  const headers = { "session-id": "old", "thread-id": "old", "x-codex-window-id": "old:3", "x-codex-turn-metadata": metadata }
+  const body = {
+    ...responseTurns(1), stream: true, prompt_cache_key: "old",
+    client_metadata: { session_id: "old", thread_id: "old", "x-codex-turn-metadata": metadata },
+  }
+  assert.equal((await send(body, headers)).status, 200)
+  assert.equal(calls.length, 2)
+  const retry = calls[1]
+  const id = retry.headers.get("session-id")
+  assert.ok(id && id !== "old")
+  assert.equal(retry.headers.get("thread-id"), id)
+  assert.equal(retry.headers.get("x-codex-window-id"), id + ":3")
+  assert.equal(retry.headers.get("authorization"), calls[0].headers.get("authorization"))
+  assert.equal(retry.body.prompt_cache_key, id)
+  assert.equal(retry.body.client_metadata.session_id, id)
+  assert.equal(retry.body.client_metadata.thread_id, id)
+  assert.deepEqual(retry.body.input, body.input)
+  for (const value of [retry.headers.get("x-codex-turn-metadata"), retry.body.client_metadata["x-codex-turn-metadata"]]) {
+    assert.deepEqual(JSON.parse(value), { session_id: id, thread_id: id, window_id: id + ":3", turn_id: "turn-1" })
+  }
+  await send({ ...body, input: [...body.input, compactPrompt], client_metadata: compactMetadata }, headers)
+  await send({ ...body, input: [{ role: "user", content: "Continue" }] }, headers)
+  assert.equal(calls.length, 3)
+  assert.equal(calls[2].headers.get("session-id"), id)
+  assert.equal(calls[0].headers.get("session-id"), "old")
+})
+
+test("session handoff folds the original history once, keeps tool pairs and stops at the second error", async (t) => {
+  const { send, forwarded } = await testTransport(t, {}, () => invalidRequest(sessionLimit.replace("累计调用", "累计\n调用")))
+  const body = responseTurns(100)
+  body.prompt_cache_key = "client-session"
+  body.input.push(
+    { type: "function_call", name: "read", call_id: "last", arguments: "{}" },
+    { type: "function_call_output", call_id: "last", output: "latest output" },
+    { role: "user", content: "Continue the work" },
+  )
+  const result = await send(body)
+  assert.equal(result.status, 400)
+  assert.equal((await result.json()).error.code, "invalid_request_error")
+  assert.equal(forwarded.length, 2)
+  const last = forwarded[1]
+  assert.notEqual(last.prompt_cache_key, forwarded[0].prompt_cache_key)
+  assert.equal(last.input.filter(item => item.role === "assistant" || item.type === "function_call").length, 12)
+  assert.deepEqual(last.input.slice(-3), body.input.slice(-3))
+  assert.match(JSON.stringify(last.input), /turn-guard-emergency/)
+  assert.doesNotMatch(JSON.stringify(last.input), /turn-guard-checkpoint/)
+})
+
+test("concurrent failures share one successor, isolated from other conversations", async (t) => {
+  const expired = new Set(["original"])
+  const { send } = await testTransport(t, {}, (body, headers) => {
+    const id = headers.get("session-id")
+    return expired.has(id) ? invalidRequest(sessionLimit) : Response.json({ id })
+  })
+  const request = async (id) => (await (await send(responseTurns(1), { "session-id": id })).json()).id
+  const [first, second] = await Promise.all([request("original"), request("original")])
+  assert.ok(first && first !== "original")
+  assert.equal(second, first)
+  assert.equal(await request("independent"), "independent")
+  expired.add(first)
+  const next = await request("original")
+  assert.ok(next && next !== first)
+  assert.equal(await request("original"), next)
+})
+
+test("other quotas and a disabled guard do not start a new session", async (t) => {
+  const ordinary = await testTransport(t, {}, () => invalidRequest("账号每日累计调用已达 100 次上限"))
+  assert.equal((await ordinary.send(responseTurns(20))).status, 400)
+  assert.equal(ordinary.forwarded.length, 1)
+  const disabled = await testTransport(t, false, () => invalidRequest(sessionLimit))
+  assert.equal((await disabled.send(responseTurns(20))).status, 400)
+  assert.equal(disabled.forwarded.length, 1)
+})
+
+test("a history turn limit retries within the same session and can still escalate to host compaction", async (t) => {
+  const sessions = []
+  const { send, forwarded } = await testTransport(t, {}, (body, headers) => {
+    sessions.push(headers.get("session-id"))
+    if (sessions.length === 1) return invalidRequest("当前会话模型已回复 100 轮")
+    return Response.json({ error: { code: "turn_limit", message: "Limit reached" } }, { status: 400 })
+  })
+  const result = await send(responseTurns(20), { "session-id": "same-thread" })
+  assert.deepEqual(sessions, ["same-thread", "same-thread"])
+  assert.equal(forwarded[1].input.filter(item => item.role === "assistant").length, 12)
+  assert.equal((await result.json()).error.code, "context_length_exceeded")
+})
+
+test("a cache-key-only conversation keeps its successor as the fold epoch changes", async (t) => {
+  const { send, forwarded } = await testTransport(t, {}, (body, headers) => {
+    if (!headers.has("session-id")) return invalidRequest(sessionLimit)
+    return Response.json({ ok: true })
+  })
+  await send({ ...responseTurns(85), prompt_cache_key: "cache-identity" })
+  await send({ ...responseTurns(86), prompt_cache_key: "cache-identity" })
+  assert.equal(forwarded.length, 3)
+  assert.notEqual(forwarded[1].prompt_cache_key, "cache-identity")
+  assert.equal(forwarded[2].prompt_cache_key, forwarded[1].prompt_cache_key)
+})
 
 test("Codex compaction streams a local summary before folding and replays Magpie's summary on the next turn", async (t) => {
   const { send, forwarded } = await testTransport(t)

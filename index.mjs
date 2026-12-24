@@ -5,6 +5,7 @@
 
 import { BASE_URL, DEFAULT_USER_AGENT, fetchModelRows, modelCatalog } from "./opencode-config.mjs"
 import { compactionResponse, expandMagpieSummary, isCompactionRequest } from "./compaction.mjs"
+import { applySession, nextSession, sessionKey } from "./session.mjs"
 
 // Pirten provider plugin.
 const PROVIDER = "pirten"
@@ -85,9 +86,8 @@ function normalizeResponsesBody(text) {
 
 // ── 轮次上限 ────────────────────────────────────────────────────────────────
 //
-// 网关对单个会话的模型回复轮数有硬上限（报 "当前会话模型已回复 100 轮"），
-// 按请求体里连续的模型输出块无状态计数。插件每轮全量回放上下文（store:false），
-// 所以在 fetch 里把超出阈值的早期轮次折叠成一段摘要就能续跑，客户端本地历史不动。
+// 历史轮数可从请求体中的连续模型输出块计算。累计调用次数由 Pirten 在
+// 服务端按会话统计，压缩过的会话也可能达到上限，届时需要交接到新会话。
 //
 // 折叠按固定步长分段（epoch）：同一段内后续请求的折叠前缀完全一致，
 // 上游 Prompt Cache 仍能命中。
@@ -109,6 +109,22 @@ const TURN_GUARD_DEFAULTS = {
 // 只认"已回复 N 轮"或"轮数 + 上限/限制"这类措辞，避免把无关的 400
 // （比如提到"第 3 轮"的参数错误）误判成超限而白白折叠一次上下文。
 const TURN_LIMIT_RE = /已回复\s*\d+\s*轮|\d+\s*轮.{0,8}(上限|限制)|轮.{0,6}(上限|限制)|turn[\s_-]?limit|too many turns/i
+const SESSION_LIMIT_RE = /(?:本|当前|单个?)会话(?:的)?累计调用(?:次数)?已(?:达到?|超过)\d+次(?:调用)?上限/
+
+function limitKind(text) {
+  let message = text
+  try {
+    const payload = JSON.parse(text)
+    const decoded = payload?.error?.message ?? payload?.message
+    if (typeof decoded === "string") message = decoded
+  } catch {
+    // 上游也可能直接返回文本。
+  }
+  if (SESSION_LIMIT_RE.test(message.replace(/\s/g, ""))) return "session"
+  // 部分旧版网关仅在 error.code 中给出 turn_limit。
+  if (TURN_LIMIT_RE.test(text) || TURN_LIMIT_RE.test(message)) return "turns"
+  return null
+}
 
 // onLimit: "compact" 时把网关的"轮数已满"交回宿主，伪装成上下文溢出：
 // omp 的 isContextOverflow 命中后会自动压缩会话并重试这一轮。
@@ -726,23 +742,23 @@ function debugLog(opts, message) {
 }
 
 // 出网关前的请求体处理：协议改写 + 轮次折叠，只解析一次。
-// 传入请求头时还会识别 Codex 摘要任务，直接返回本地 Response。
-// 解析失败、非对话请求体、以及没触发折叠的 chat 请求体都原样返回（字节不变）。
+// 传入请求头时还会识别 Codex 摘要任务，返回本地 Response。
+// 解析失败、非对话请求体、以及未折叠或交接的 chat 请求体都保留原始字节。
 // emergency：网关已判轮数超限，只保留最近 emergencyKeepTurns 轮。
 //
 // log 打开时**每条路径**都打一行（解析失败、已关闭、未识别形态也算）：
 // 一行都没有就说明请求根本没走本插件的 loader.fetch，而不是计数或阈值的问题。
-function prepareRequestBody(text, opts, emergency = false, headers) {
+function prepareRequest(text, opts, { headers, handoffs, newSession, emergency = false } = {}) {
   let body
   try {
     body = JSON.parse(text)
   } catch {
     debugLog(opts, "请求体不是 JSON，未处理")
-    return text
+    return { text, headers }
   }
   if (!body || typeof body !== "object") {
     debugLog(opts, "请求体不是对象，未处理")
-    return text
+    return { text, headers }
   }
 
   if (opts.enabled && headers && isCompactionRequest(body, headers)) {
@@ -750,34 +766,54 @@ function prepareRequestBody(text, opts, emergency = false, headers) {
     const history = body.input.slice(0, -1)
     const summary = buildCompactionSummary(history, opts.maxDigestChars)
     debugLog(opts, `Codex 本地压缩：${history.length} 项 → ${summary.length} 字符`)
-    return compactionResponse(body, summary)
+    return { response: compactionResponse(body, summary) }
   }
 
   const isResponses = "input" in body
   if (isResponses) normalizeResponsesObject(body, opts.enabled)
-  // 没折叠时的返回值：Responses 形态要带上协议改写，chat 形态保持原文字节。
-  const unchanged = () => (isResponses ? JSON.stringify(body) : text)
+  const folded = foldRequestHistory(body, opts, emergency)
+  const outgoing = folded ?? body
+  let session
+  if (opts.enabled && handoffs && (isResponses || Array.isArray(body.messages))) {
+    // 从未轮换缓存键的原始请求取会话标识。只改发往 Pirten 的副本。
+    const key = sessionKey(body, headers)
+    const id = newSession ?? handoffs.get(key)
+    session = { key, id }
+    if (id) {
+      headers = new Headers(headers)
+      applySession(outgoing, headers, key, id, opts.rotateCacheKey)
+    }
+  }
+  if (isResponses || folded || session?.id) text = JSON.stringify(outgoing)
+  return { text, headers, session }
+}
 
+function prepareRequestBody(text, opts, emergency = false, headers) {
+  const request = prepareRequest(text, opts, { emergency, headers })
+  return request.response ?? request.text
+}
+
+function foldRequestHistory(body, opts, emergency) {
   if (!opts.enabled && !emergency) {
     debugLog(opts, "已关闭（turnGuard: false），未折叠")
-    return unchanged()
+    return null
   }
   if (opts.onLimit === "compact" && !emergency) {
     // 交给宿主压缩：这里必须原样发出去，让网关自己判超限。
     debugLog(opts, `compact 模式：不折叠，等网关判定（当前 ${countTurns(body) ?? "?"} 轮）`)
-    return unchanged()
+    return null
   }
 
   const folded = foldBody(body, opts, emergency)
   if (!folded) {
     const total = countTurns(body)
     debugLog(opts, total === null ? "未识别对话形态，未折叠" : `计数 ${total} 轮（阈值 ${opts.maxTurns}），未折叠`)
-    return unchanged()
+    return null
   }
 
   const kind = emergency ? "emergency" : opts.mode
   debugLog(opts, `${kind}: ${folded.totalTurns} 轮 → 折叠前 ${folded.cutTurns} 轮（epoch ${folded.epoch}）`)
-  return JSON.stringify(folded.body)
+  return folded.body
 }
 
 function encodeBody(text, isText) {
@@ -838,17 +874,20 @@ function resetEscalations() {
   escalatedAt.clear()
 }
 
-// 网关判轮数超限后的处理；这次响应与轮数无关时返回 null。
-//
-// 升级链：紧急折叠后重试一次；重试后仍超限（网关按会话而不是按请求体计数时，折叠请求体
-// 无解），或者已经没得可折了 → 把超限伪装成上下文溢出交回宿主，由宿主压缩会话后重试。
-// 同一段历史只交宿主一次：宿主不认这个错误、或压缩没降轮数而原样重试时，再交只会空转，
-// 这时退回紧急折叠（折叠不了就交回网关的真实 400）。
-async function handleTurnLimit(res, { input, init, headers, requestText, bodyIsText, turnGuard }) {
-  if (res.status !== 400 || requestText === null || !turnGuard.enabled) return null
+// 单次请求最多重试一次。会话已满时，即使历史刚压缩过，也要开启新的上游会话。
+async function handleTurnLimit(res, { send, request, originalText, headers, handoffs, turnGuard }) {
   const peek = await res.clone().text()
-  if (!TURN_LIMIT_RE.test(peek)) return null
+  const kind = limitKind(peek)
+  if (!kind) return res
+  if (kind === "session") {
+    const { key, id } = request.session
+    const newSession = nextSession(handoffs, key, id)
+    debugLog(turnGuard, "会话累计调用已满，将原始历史交接到新会话并重试一次")
+    return send(prepareRequest(originalText, turnGuard, { headers, handoffs, newSession, emergency: true }))
+  }
 
+  // 历史轮数超限时保留原有流程，同一段历史最多交给宿主压缩一次。
+  const requestText = request.text
   const key = conversationKey(requestText)
   const mayEscalate = !alreadyEscalated(key)
   const escalate = (gatewayText) => {
@@ -858,12 +897,12 @@ async function handleTurnLimit(res, { input, init, headers, requestText, bodyIsT
   const emergency = prepareRequestBody(requestText, turnGuard, true)
 
   if (turnGuard.onLimit === "compact" && mayEscalate) return escalate(peek)
-  if (emergency === requestText) return mayEscalate ? escalate(peek) : null
+  if (emergency === requestText) return mayEscalate ? escalate(peek) : res
 
-  const retry = await fetch(input, { ...init, headers, body: encodeBody(emergency, bodyIsText) })
+  const retry = await send({ headers: request.headers, text: emergency })
   if (retry.status === 400) {
     const retryPeek = await retry.clone().text()
-    if (TURN_LIMIT_RE.test(retryPeek) && mayEscalate) return escalate(retryPeek)
+    if (limitKind(retryPeek) === "turns" && mayEscalate) return escalate(retryPeek)
   }
   return retry
 }
@@ -979,6 +1018,7 @@ export const PirtenPlugin = async (input, options) => {
   // options.turnGuard：false 关闭轮次折叠；对象覆盖阈值等参数（见 README）。
   const turnGuard = resolveTurnGuard(options?.turnGuard)
   const modelLimits = options?.modelLimits
+  const handoffs = new Map()
 
   return {
     config: async (cfg) => {
@@ -1040,30 +1080,33 @@ export const PirtenPlugin = async (input, options) => {
           apiKey: auth.key,
           headers: { "User-Agent": pickUserAgent(null, userAgent) },
           async fetch(input, init) {
-            let headers = new Headers(init?.headers)
+            const headers = new Headers(init?.headers)
             if (!headers.get("authorization")) headers.set("authorization", `Bearer ${auth.key}`)
 
             // Preserve the client's actual User-Agent when present; otherwise use the configured fallback.
             const incomingUa = headers.get("user-agent")
-            let sentUa = incomingUa && !/^magpie\//i.test(incomingUa) ? incomingUa : pickUserAgent(null, userAgent)
+            const sentUa = incomingUa && !/^magpie\//i.test(incomingUa) ? incomingUa : pickUserAgent(null, userAgent)
             headers.set("user-agent", sentUa)
 
-            let body = init?.body
-            let requestText = null
-            const bodyIsText = typeof body === "string"
-            if (body != null && !headers.get("content-type")?.includes("multipart")) {
-              const text = bodyIsText ? body : new TextDecoder().decode(body)
-              const prepared = prepareRequestBody(text, turnGuard, false, headers)
-              if (prepared instanceof Response) return prepared
-              requestText = prepared
-              body = encodeBody(requestText, bodyIsText)
+            const body = init?.body
+            if (body == null || headers.get("content-type")?.includes("multipart")) {
+              return fetch(input, { ...init, headers })
             }
 
-            let res = await fetch(input, { ...init, headers, body })
-
-            // 网关判轮数超限：紧急折叠重试，仍超限就交回宿主压缩（见 handleTurnLimit）。
-            const turnLimited = await handleTurnLimit(res, { input, init, headers, requestText, bodyIsText, turnGuard })
-            return turnLimited ?? res
+            const bodyIsText = typeof body === "string"
+            const originalText = bodyIsText ? body : new TextDecoder().decode(body)
+            // 规范化、折叠或会话交接都会改变字节数，交给 fetch 按实际请求重新计算。
+            headers.delete("content-length")
+            const request = prepareRequest(originalText, turnGuard, { headers, handoffs })
+            if (request.response) return request.response
+            const send = (outgoing) => fetch(input, {
+              ...init,
+              headers: outgoing.headers,
+              body: encodeBody(outgoing.text, bodyIsText),
+            })
+            const res = await send(request)
+            if (res.status !== 400 || !request.session) return res
+            return handleTurnLimit(res, { send, request, originalText, headers, handoffs, turnGuard })
           },
         }
       },

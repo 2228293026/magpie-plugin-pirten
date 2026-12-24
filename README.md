@@ -19,6 +19,10 @@ Enter your API key only in Magpie's interactive login prompt. Do not put it in s
 
 Once a request exceeds 85 model turns, the plugin folds the oldest 55 turns into a checkpoint. It keeps at least 30 recent turns verbatim and reuses that checkpoint until the next threshold. If the gateway still returns a turn-limit error, it tries an emergency fold and one retry. The setting page exposes threshold, mode, and logging options. Set `turnGuard.maxTurns` to a value from 20 to 98.
 
+Pirten also counts API calls across the lifetime of a session, including calls made before a local compaction. When Pirten reports that the session has reached its 100-call limit, Turn Guard starts a new upstream session and retries the rejected request once. The handoff uses the configured summary or archive and keeps the latest `emergencyKeepTurns` turns intact (12 by default). Shorter conversations carry over in full.
+
+The plugin keeps the session mapping in memory. Concurrent and subsequent calls with the same client session ID share the new upstream session. If the retry also fails, the client receives that error. For a manual handoff, follow [Pirten's session handoff guide](https://free.pirten.com/handoff).
+
 ## Codex compaction
 
 Select the model listed under **Pirten Free API** in Magpie. When a separate provider already owns `pirten`, the plugin model typically appears as `pirten-plugin/gpt-6.3-astra`. Check the exact name with `magpie models codex`.
@@ -33,7 +37,6 @@ The summary extracts user requests, progress, paths, and recent tool results fro
 - Models are discovered from `GET /models`. The account checked during adaptation returned `gpt-6.3-astra`.
 - Requests use OpenAI Responses and `store: false`, replaying the folded history.
 - The adapter does not make panel-login or check-in requests.
-- The 100-turn rule is service-side. This plugin manages the history it sends; it does not change the gateway's counter or claim to bypass other service or policy limits.
 
 ## Local tests
 
