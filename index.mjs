@@ -2,22 +2,13 @@
 //
 // 默认在原会话中回放消息和工具记录，仅在 Codex 请求压缩时生成本地摘要。
 
-import { BASE_URL, DEFAULT_USER_AGENT, fetchModelRows, modelCatalog } from "./opencode-config.mjs"
+import { BASE_URL, fetchModelRows, modelCatalog, pirtenHeaders } from "./opencode-config.mjs"
 import { compactionResponse, expandMagpieSummary, isCompactionRequest } from "./compaction.mjs"
+import { responsesSocket } from "./responses-websocket.mjs"
 
 // Pirten provider plugin.
 const PROVIDER = "pirten"
 const SUSPENSION_COOLDOWN_MS = 2 * 60 * 1000
-
-// Pirten 不要求特殊客户端白名单；透传真实 User-Agent 即可。
-const DEFAULT_UA = DEFAULT_USER_AGENT
-
-function resolveUserAgent(option) {
-  return typeof option === "string" && option.trim() ? option.trim() : null
-}
-function pickUserAgent(current, override) {
-  return override || (typeof current === "string" && current.trim()) || DEFAULT_UA
-}
 
 function itemText(item) {
   const content = item?.content
@@ -813,7 +804,8 @@ function prepareRequest(text, opts, { headers, emergency = false } = {}) {
   if (opts.enabled && Array.isArray(body.input)) body.input = body.input.map(expandMagpieSummary)
   const folded = foldRequestHistory(body, opts, emergency)
   if (isResponses || folded) text = JSON.stringify(folded ?? body)
-  return { text, headers, conversation: isResponses || Array.isArray(body.messages) }
+  const socketBody = isResponses && body.stream === true && !body.background ? folded ?? body : undefined
+  return { text, headers, socketBody, conversation: isResponses || Array.isArray(body.messages) }
 }
 
 function prepareRequestBody(text, opts, emergency = false, headers) {
@@ -915,12 +907,12 @@ async function handleTurnLimit(res, context) {
     markEscalated(key)
     return contextOverflowResponse(gatewayText)
   }
-  const emergency = prepareRequestBody(requestText, turnGuard, true)
+  const emergency = prepareRequest(requestText, turnGuard, { emergency: true, headers: request.headers })
 
   if (turnGuard.onLimit === "compact" && mayEscalate) return escalate(limit)
-  if (emergency === requestText) return mayEscalate ? escalate(limit) : res
+  if (emergency.text === requestText) return mayEscalate ? escalate(limit) : res
 
-  const retry = await send({ headers: request.headers, text: emergency })
+  const retry = await send(emergency)
   const retryLimit = await readTurnLimit(retry)
   if (retryLimit && mayEscalate) return escalate(retryLimit)
   return retry
@@ -936,8 +928,12 @@ export const _internal = {
 // Public exports for Magpie provider discovery.
 export const PirtenPlugin = async (input, options) => {
   const baseUrl = (options?.baseUrl ?? BASE_URL).replace(/\/+$/, "")
-  // options.userAgent 可覆盖出站 User-Agent；默认使用一个兼容的 OpenCode 身份。
-  const userAgent = resolveUserAgent(options?.userAgent)
+  const requestOptions = {
+    ua: typeof options?.userAgent === "string" ? options.userAgent.trim() || undefined : undefined,
+    headers: options?.headers,
+  }
+  const socketDefault = options?.websocket === true
+  const useWebSocket = () => input?.magpie?.option?.(PROVIDER, "websocket") ?? socketDefault
   // options.turnGuard：false 关闭轮次折叠；对象覆盖阈值等参数（见 README）。
   const turnGuard = resolveTurnGuard(options?.turnGuard)
   const modelLimits = options?.modelLimits
@@ -958,6 +954,17 @@ export const PirtenPlugin = async (input, options) => {
 
     auth: {
       provider: PROVIDER,
+      options: [{
+        key: "websocket",
+        label: "Responses over WebSocket",
+        labels: { zh: "通过 WebSocket 发送 Responses 请求", "zh-TW": "透過 WebSocket 傳送 Responses 請求" },
+        description: "For streamed turns. If the handshake fails, use HTTP for 10 minutes.",
+        descriptions: {
+          zh: "用于流式对话。握手失败后自动改用 HTTP，10 分钟后再尝试。",
+          "zh-TW": "用於串流對話。握手失敗後自動改用 HTTP，10 分鐘後再嘗試。",
+        },
+        default: socketDefault,
+      }],
       methods: [
         { type: "api", label: "Pirten API key", placeholder: "sk-…" },
       ],
@@ -967,7 +974,7 @@ export const PirtenPlugin = async (input, options) => {
         if (auth?.type !== "api" || !auth.key) return { error: "没有登录", windows: [] }
         try {
           const res = await fetch(`${baseUrl}/usage`, {
-            headers: { authorization: `Bearer ${auth.key}`, "user-agent": pickUserAgent(null, userAgent) },
+            headers: pirtenHeaders(auth.key, requestOptions),
           })
           if (!res.ok) return { error: `Pirten answered ${res.status}`, windows: [] }
           const u = await res.json()
@@ -997,20 +1004,15 @@ export const PirtenPlugin = async (input, options) => {
       async loader(getAuth) {
         const auth = await getAuth()
         if (auth?.type !== "api" || !auth.key) return {}
-        const authorization = `Bearer ${auth.key}`
+        const defaults = pirtenHeaders(auth.key, requestOptions)
+        const socket = responsesSocket()
         let suspension
         return {
           baseURL: baseUrl,
           apiKey: auth.key,
-          headers: { "User-Agent": pickUserAgent(null, userAgent) },
+          headers: { "User-Agent": defaults.get("user-agent") },
           async fetch(input, init) {
-            const headers = new Headers(init?.headers)
-            if (!headers.get("authorization")) headers.set("authorization", authorization)
-
-            // Preserve the client's actual User-Agent when present; otherwise use the configured fallback.
-            const incomingUa = headers.get("user-agent")
-            const sentUa = incomingUa && !/^magpie\//i.test(incomingUa) ? incomingUa : pickUserAgent(null, userAgent)
-            headers.set("user-agent", sentUa)
+            const headers = pirtenHeaders(auth.key, requestOptions, init?.headers ?? input?.headers)
 
             const body = init?.body
             if (body == null || headers.get("content-type")?.includes("multipart")) {
@@ -1026,10 +1028,14 @@ export const PirtenPlugin = async (input, options) => {
             // Magpie 已开始转发流时，宿主可能在收到 403 后立即重连。
             // 只在同一登录、同一凭据下短暂复用明确的停用错误，压缩仍能在本地完成。
             const guard = turnGuard.enabled && request.conversation
-            const sameAccount = guard && headers.get("authorization") === authorization
+            const sameAccount = guard && headers.get("authorization") === defaults.get("authorization")
             const send = async (outgoing) => {
               if (sameAccount && suspension?.until > Date.now()) return suspension.response.clone()
-              const response = await fetch(input, {
+              let response
+              if (outgoing.socketBody && init.method?.toUpperCase() === "POST" && useWebSocket()) {
+                response = await socket(input, outgoing.headers, outgoing.socketBody, init.signal)
+              }
+              response ??= await fetch(input, {
                 ...init,
                 headers: outgoing.headers,
                 body: encodeBody(outgoing.text, bodyIsText),
@@ -1054,10 +1060,9 @@ export const PirtenPlugin = async (input, options) => {
       id: PROVIDER,
       async models(provider, { auth } = {}) {
         if (auth?.type !== "api" || !auth.key) return provider.models
-        const ua = pickUserAgent(null, userAgent)
         let data
         try {
-          data = await fetchModelRows(auth.key, { baseUrl, ua })
+          data = await fetchModelRows(auth.key, { baseUrl, ...requestOptions })
         } catch {
           return provider.models
         }

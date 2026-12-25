@@ -8,6 +8,9 @@
     "index.mjs",
     "compaction.mjs",
     "opencode-config.mjs",
+    "responses-websocket.mjs",
+    "provider/index.html",
+    "provider/headers.js",
     "README.md",
     "LICENSE",
     "icon.svg",
@@ -44,6 +47,15 @@
       "zh": "Pirten OpenAI Responses API，带可配置的百轮会话守护。"
     },
     "maxConcurrency": 4,
+    "panels": [
+      {
+        "id": "headers",
+        "slot": "provider",
+        "title": "Request headers",
+        "titles": { "zh": "自定义请求头", "zh-TW": "自訂請求標頭" },
+        "file": "provider/index.html"
+      }
+    ],
     "page": {
       "title": "Pirten Turn Guard",
       "titles": {

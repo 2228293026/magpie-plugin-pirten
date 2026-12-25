@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Pirten 请求头</title>
+  <script src="_magpie/bridge.js"></script>
+  <style>
+    body { padding: 0; background: transparent; }
+    fieldset { margin: 0; padding: 0; border: 0; min-width: 0; }
+    .row, .actions { display: flex; align-items: center; gap: 6px; margin-top: 6px; }
+    input { min-width: 0; flex: 2; }
+    input:first-child { flex: 1; }
+    .actions { flex-wrap: wrap; }
+    #status { flex: 1; color: var(--magpie-muted); }
+    #status.error { color: var(--magpie-red); }
+  </style>
+</head>
+<body>
+  <fieldset id="editor" disabled>
+    <small>对模型列表、额度查询、对话和 WebSocket 握手生效。同名请求头以这里的值为准。</small>
+    <div id="rows"></div>
+    <template id="header">
+      <div class="row">
+        <input aria-label="请求头名称" placeholder="Header-Name" autocapitalize="none" autocomplete="off" spellcheck="false">
+        <input aria-label="请求头值" placeholder="值" autocapitalize="none" autocomplete="off" spellcheck="false">
+        <button type="button" aria-label="移除请求头">×</button>
+      </div>
+    </template>
+    <div class="actions">
+      <button type="button" id="add">＋ 添加请求头</button>
+      <small role="status" id="status"></small>
+      <button type="button" id="save" disabled>保存请求头</button>
+    </div>
+  </fieldset>
+  <script src="headers.js"></script>
+</body>
+</html>

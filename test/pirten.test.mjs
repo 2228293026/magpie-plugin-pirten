@@ -38,6 +38,111 @@ test("registers the Pirten provider with API-key login", async () => {
   assert.equal(cfg.provider.pirten.api, BASE_URL)
   assert.equal(plugin.auth.provider, "pirten")
   assert.equal(plugin.auth.methods.length, 1)
+  assert.equal(plugin.auth.options.find(option => option.key === "websocket").default, false)
+})
+
+test("provider headers apply to models, quota and HTTP with case-insensitive overrides", async (t) => {
+  const seen = []
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    seen.push([url, new Headers(init.headers)])
+    return Response.json({ data: [], quota: {} })
+  })
+  const auth = { type: "api", key: "fixture" }
+  const plugin = await PirtenPlugin({}, {
+    baseUrl: testUrl, headers: { "X-Route": "local", "User-Agent": "custom" },
+  })
+  await plugin.provider.models({}, { auth })
+  await plugin.auth.usage(async () => auth)
+  const client = await plugin.auth.loader(async () => auth)
+  await client.fetch(testUrl + "/responses", {
+    method: "POST", headers: { "x-route": "agent", "user-agent": "agent" }, body: JSON.stringify(responseTurns(1)),
+  })
+  assert.deepEqual(seen.map(([url]) => url), ["/models", "/usage", "/responses"].map(path => testUrl + path))
+  for (const [, headers] of seen) {
+    assert.equal(headers.get("x-route"), "local")
+    assert.equal(headers.get("user-agent"), "custom")
+    assert.equal(headers.get("authorization"), "Bearer fixture")
+  }
+})
+
+async function socketFixture(t, connect) {
+  const sockets = []
+  t.mock.method(globalThis, "WebSocket", function (url, { headers }) {
+    const socket = {
+      url,
+      headers: new Headers(headers),
+      close() { this.closed = true },
+      reply(event) { this.onmessage({ data: JSON.stringify(event) }) },
+    }
+    sockets.push(socket)
+    queueMicrotask(() => connect(socket))
+    return socket
+  })
+  const http = t.mock.method(globalThis, "fetch", async () => Response.json({ http: true }))
+  const magpie = { option: (provider, key) => provider === "pirten" && key === "websocket" }
+  const plugin = await PirtenPlugin({ magpie }, { baseUrl: testUrl, headers: { "X-Route": "local" } })
+  const client = await plugin.auth.loader(async () => ({ type: "api", key: "fixture" }))
+  function send(signal) {
+    return client.fetch(testUrl + "/responses", {
+      method: "POST", signal, headers: { "x-magpie-work-dir": "private", "session-id": "original" },
+      body: JSON.stringify({ ...responseTurns(1), stream: true }),
+    })
+  }
+  return { send, sockets, http, magpie }
+}
+
+test("the live provider switch sends normalized Responses over WebSocket and returns SSE", async (t) => {
+  const { send, sockets, http, magpie } = await socketFixture(t, socket => {
+    socket.send = text => { socket.body = JSON.parse(text) }
+    socket.onopen()
+    socket.reply({ type: "response.created" })
+    socket.reply({ type: "response.completed" })
+  })
+  const result = await send()
+  const [socket] = sockets
+  assert.equal(socket.url, "wss://pirten.invalid/v1/responses")
+  assert.equal(socket.headers.get("authorization"), "Bearer fixture")
+  assert.equal(socket.headers.get("x-route"), "local")
+  assert.equal(socket.headers.get("session-id"), "original")
+  assert.equal(socket.headers.has("x-magpie-work-dir"), false)
+  assert.equal(socket.body.type, "response.create")
+  assert.equal(socket.body.store, false)
+  assert.equal(socket.body.previous_response_id, undefined)
+  assert.equal(socket.body.stream, undefined)
+  assert.match(await result.text(), /event: response.created.*event: response.completed/s)
+  assert.equal(socket.closed, true)
+  assert.equal(http.mock.callCount(), 0)
+  magpie.option = () => false
+  await send()
+  assert.equal(http.mock.callCount(), 1)
+})
+
+test("a failed upgrade falls back to HTTP for ten minutes", async (t) => {
+  let now = Date.now()
+  t.mock.method(Date, "now", () => now)
+  const { send, sockets, http } = await socketFixture(t, socket => socket.onerror())
+  await send()
+  await send()
+  assert.equal(sockets.length, 1)
+  now += 600001
+  await send()
+  assert.equal(sockets.length, 2)
+  assert.equal(http.mock.callCount(), 3)
+})
+
+test("WebSocket disconnects after sending and cancelled handshakes never replay the turn", async (t) => {
+  const { send, sockets, http } = await socketFixture(t, socket => {
+    socket.send = () => {}
+    socket.onopen()
+    socket.onclose()
+  })
+  await assert.rejects(send(), /WebSocket/)
+  const controller = new AbortController()
+  const pending = send(controller.signal)
+  controller.abort()
+  await assert.rejects(pending, { name: "AbortError" })
+  assert.equal(sockets[1].closed, true)
+  assert.equal(http.mock.callCount(), 0)
 })
 
 test("Astra advertises persistent effort when Pirten omits reasoning levels", () => {
@@ -169,6 +274,18 @@ test("session limits, rate limits and service errors pass through once in every 
 })
 
 const paused = "Pirten Free API: 账号因长期对话通过率过低已暂停 API 调用，如有误判请联系管理员解封"
+
+test("a WebSocket suspension enters the same cooldown as HTTP", async (t) => {
+  const { send, sockets, http } = await socketFixture(t, socket => {
+    socket.send = () => {}
+    socket.onopen()
+    socket.reply({ type: "error", status: 403, error: { message: paused } })
+  })
+  assert.equal((await send()).status, 403)
+  assert.equal((await (await send()).json()).error.message, paused)
+  assert.equal(sockets.length, 1)
+  assert.equal(http.mock.callCount(), 0)
+})
 
 test("an account suspension stops reconnects across threads while local compaction remains available", async (t) => {
   let now = Date.now()

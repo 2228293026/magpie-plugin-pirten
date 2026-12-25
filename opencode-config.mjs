@@ -115,13 +115,23 @@ export function buildOpenCodeConfig(rows, { modelLimits, templateModels = {} } =
   }
 }
 
-export async function fetchModelRows(apiKey, { baseUrl = BASE_URL, ua = DEFAULT_USER_AGENT, fetchImpl = fetch } = {}) {
+// 供应商设置优先于客户端同名请求头。未指定时保留客户端的身份。
+export function pirtenHeaders(apiKey, { ua = DEFAULT_USER_AGENT, headers } = {}, incoming) {
+  const result = new Headers(incoming)
+  if (!result.get("authorization")) result.set("authorization", `Bearer ${apiKey}`)
+  const agent = result.get("user-agent")
+  if (!agent || /^magpie\//i.test(agent)) result.set("user-agent", ua)
+  for (const [name, value] of new Headers(headers)) result.set(name, value)
+  return result
+}
+
+export async function fetchModelRows(apiKey, { baseUrl = BASE_URL, ua, headers, fetchImpl = fetch } = {}) {
   if (typeof apiKey !== "string" || !/^[\x21-\x7e]+$/.test(apiKey.trim())) {
     throw new Error("Enter a valid Pirten API key")
   }
   const response = await fetchImpl(`${baseUrl.replace(/\/+$/, "")}/models`, {
     credentials: "omit",
-    headers: { authorization: `Bearer ${apiKey.trim()}`, "user-agent": ua },
+    headers: pirtenHeaders(apiKey.trim(), { ua, headers }),
     signal: AbortSignal.timeout(15000),
     redirect: "error",
   })
