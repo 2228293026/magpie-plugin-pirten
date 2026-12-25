@@ -1,5 +1,4 @@
-// Pirten 的会话累计调用数属于上游会话。把新的会话 ID 绑定到宿主原来的
-// 会话，后续请求（包括本地压缩后的短历史）继续使用同一个上游会话。
+// 每个宿主会话只记录新会话的 ID 和交接边界，不缓存聊天内容。
 const SESSION_HEADERS = ["session-id", "session_id", "x-session-id", "x-codex-session-id"]
 const THREAD_HEADERS = ["thread-id", "thread_id"]
 const CODEX_METADATA = "x-codex-turn-metadata"
@@ -28,21 +27,21 @@ export function sessionKey(body, headers) {
   if (typeof session === "string" && session) return session
   const metadata = readMetadata(client?.[CODEX_METADATA] ?? headers.get(CODEX_METADATA))
   const fallback = metadata?.session_id || firstHeader(headers, THREAD_HEADERS) ||
-    client?.thread_id || metadata?.thread_id || body.thread_id || body.prompt_cache_key
+    client?.thread_id || metadata?.thread_id || body.thread_id || headers.get("x-magpie-session") || body.prompt_cache_key
   return typeof fallback === "string" && fallback ? fallback : null
 }
 
-export function nextSession(handoffs, key, sentId) {
+export function nextSession(handoffs, key, sent) {
   const current = handoffs.get(key)
   // 并发请求可能同时收到旧会话的 400，只建立一个后继会话。
-  if (current && current !== sentId) return current
-  const id = crypto.randomUUID()
+  if (current && current !== sent) return current
+  const handoff = { id: crypto.randomUUID() }
   if (key) {
     handoffs.delete(key)
-    handoffs.set(key, id)
+    handoffs.set(key, handoff)
     if (handoffs.size > MAX_HANDOFFS) handoffs.delete(handoffs.keys().next().value)
   }
-  return id
+  return handoff
 }
 
 // 只同步引用原会话的字段。独立子线程、设备、请求、工具调用的 ID 各自保留。
@@ -63,7 +62,8 @@ export function applySession(body, headers, key, id, rotateCacheKey) {
     return typeof value === "string" ? JSON.stringify(metadata) : metadata
   }
 
-  for (const name of [...SESSION_HEADERS, ...THREAD_HEADERS, WINDOW_ID]) {
+  // Codex 还会在 x-client-request-id 中复用会话 ID，其他客户端可使用独立请求 ID。
+  for (const name of [...SESSION_HEADERS, ...THREAD_HEADERS, WINDOW_ID, "x-client-request-id"]) {
     if (headers.has(name)) headers.set(name, replace(headers.get(name)))
   }
   headers.set("session-id", id)

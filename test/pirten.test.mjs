@@ -104,7 +104,10 @@ test("a cumulative call limit starts one new Pirten session even with short, com
     return Response.json({ ok: true })
   })
   const metadata = JSON.stringify({ session_id: "old", thread_id: "old", window_id: "old:3", turn_id: "turn-1" })
-  const headers = { "session-id": "old", "thread-id": "old", "x-codex-window-id": "old:3", "x-codex-turn-metadata": metadata }
+  const headers = {
+    "session-id": "old", "thread-id": "old", "x-client-request-id": "old",
+    "x-codex-window-id": "old:3", "x-codex-turn-metadata": metadata,
+  }
   const body = {
     ...responseTurns(1), stream: true, prompt_cache_key: "old",
     client_metadata: { session_id: "old", thread_id: "old", "x-codex-turn-metadata": metadata },
@@ -115,12 +118,14 @@ test("a cumulative call limit starts one new Pirten session even with short, com
   const id = retry.headers.get("session-id")
   assert.ok(id && id !== "old")
   assert.equal(retry.headers.get("thread-id"), id)
+  assert.equal(retry.headers.get("x-client-request-id"), id)
   assert.equal(retry.headers.get("x-codex-window-id"), id + ":3")
   assert.equal(retry.headers.get("authorization"), calls[0].headers.get("authorization"))
   assert.equal(retry.body.prompt_cache_key, id)
   assert.equal(retry.body.client_metadata.session_id, id)
   assert.equal(retry.body.client_metadata.thread_id, id)
-  assert.deepEqual(retry.body.input, body.input)
+  assert.match(retry.body.input[0].content[0].text, /会话交接摘要.*initial.*answer 1/s)
+  assert.deepEqual(retry.body.input.slice(1), body.input.slice(-1))
   for (const value of [retry.headers.get("x-codex-turn-metadata"), retry.body.client_metadata["x-codex-turn-metadata"]]) {
     assert.deepEqual(JSON.parse(value), { session_id: id, thread_id: id, window_id: id + ":3", turn_id: "turn-1" })
   }
@@ -131,7 +136,7 @@ test("a cumulative call limit starts one new Pirten session even with short, com
   assert.equal(calls[0].headers.get("session-id"), "old")
 })
 
-test("session handoff folds the original history once, keeps tool pairs and stops at the second error", async (t) => {
+test("session handoff summarizes completed work from the original input and stops at the second error", async (t) => {
   const { send, forwarded } = await testTransport(t, {}, () => invalidRequest(sessionLimit.replace("累计调用", "累计\n调用")))
   const body = responseTurns(100)
   body.prompt_cache_key = "client-session"
@@ -146,10 +151,135 @@ test("session handoff folds the original history once, keeps tool pairs and stop
   assert.equal(forwarded.length, 2)
   const last = forwarded[1]
   assert.notEqual(last.prompt_cache_key, forwarded[0].prompt_cache_key)
-  assert.equal(last.input.filter(item => item.role === "assistant" || item.type === "function_call").length, 12)
-  assert.deepEqual(last.input.slice(-3), body.input.slice(-3))
-  assert.match(JSON.stringify(last.input), /turn-guard-emergency/)
+  assert.deepEqual(last.input.slice(1), body.input.slice(-1))
+  assert.match(last.input[0].content[0].text, /initial.*answer 100.*latest output/s)
   assert.doesNotMatch(JSON.stringify(last.input), /turn-guard-checkpoint/)
+})
+
+function magpieSummary(text) {
+  return { type: "compaction", encrypted_content: "magpie1:" + Buffer.from(text).toString("base64url") }
+}
+
+test("a compacted user-only prefix stays behind the handoff on append and after another Codex compaction", async (t) => {
+  const old = Array.from({ length: 34 }, (_, id) => ({ role: "user", content: "already summarized " + id }))
+  const headers = { "session-id": "codex", "x-client-request-id": "independent-request" }
+  const { send, forwarded } = await testTransport(t, {}, (body, sent) => {
+    assert.equal(sent.get("x-client-request-id"), "independent-request")
+    // Changing only the session ID cannot satisfy this upstream.
+    if (body.input[0].content === old[0].content) return invalidRequest(sessionLimit)
+    return Response.json({ ok: true })
+  })
+  const env = { role: "user", content: "<environment_context>current workspace</environment_context>" }
+  const latest = { role: "user", content: "continue the task" }
+  const input = [
+    ...old, magpieSummary("会话交接摘要（历史记录，按最新用户要求继续）\n\noriginal goal"),
+    { role: "developer", content: "current rules" }, env,
+    { type: "agent_message", content: [{ type: "input_text", text: "review completed" }] }, latest,
+  ]
+  const body = { model: "gpt-6.3-astra", input, stream: true }
+  assert.equal((await send(body, headers)).status, 200)
+  const retry = forwarded[1]
+  assert.equal(retry.instructions, "current rules")
+  assert.deepEqual(retry.input.slice(1), [env, latest])
+  assert.match(retry.input[0].content[0].text, /original goal.*review completed/s)
+  assert.doesNotMatch(JSON.stringify(retry), /already summarized|magpie1:/)
+
+  const extra = [{ role: "assistant", content: "new progress" }, { role: "user", content: "next step" }]
+  input.push(...extra)
+  await send(body, headers)
+  assert.deepEqual(forwarded[2].input, [...retry.input, ...extra])
+
+  const result = await send({ ...body, stream: false, input: [...input, compactPrompt], client_metadata: compactMetadata }, headers)
+  const summary = (await result.json()).output[0].content[0].text
+  const followUp = { role: "user", content: "verify" }
+  await send({ ...body, input: [...old, latest, magpieSummary(summary), followUp] }, headers)
+  assert.equal(forwarded.length, 4)
+  assert.deepEqual(forwarded[3].input.slice(1), [followUp])
+  const resumed = forwarded[3].input[0].content[0].text
+  assert.equal(resumed, summary)
+  assert.match(resumed, /review completed.*new progress/s)
+  assert.doesNotMatch(resumed, /already summarized/)
+})
+
+test("a handoff with many tool rounds keeps the current request and overlapping calls with their outputs", async (t) => {
+  const { send, forwarded } = await testTransport(t, { maxDigestChars: 2000 }, (body, headers) =>
+    headers.get("session-id") === "old" ? invalidRequest(sessionLimit) : Response.json({ ok: true }))
+  const task = { role: "user", content: [
+    { type: "input_text", text: "current task" },
+    { type: "input_image", image_url: "data:image/png;base64,AAAA" },
+  ] }
+  const input = [
+    ...Array.from({ length: 57 }, () => ({ role: "user", content: "past conversation" })),
+    magpieSummary("original goal " + "x".repeat(4000)), task,
+  ]
+  for (let i = 0; i < 13; i++) {
+    input.push(
+      { type: "function_call", name: "read", call_id: "read" + i, arguments: "{}" },
+      { type: "function_call_output", call_id: "read" + i, output: "result " + i + "-".repeat(12000) },
+    )
+  }
+  const current = [
+    { type: "reasoning", summary: [] },
+    { type: "function_call", name: "read", call_id: "late", arguments: "{}" },
+    { type: "function_call", name: "read", call_id: "first", arguments: "{}" },
+    { type: "function_call_output", call_id: "first", output: "first result" },
+    { type: "custom_tool_call", name: "edit", call_id: "active", input: "change" },
+    { type: "custom_tool_call_output", call_id: "active", output: "changed" },
+  ]
+  await send({ input: [...input, ...current] }, { "session-id": "old" })
+  const retry = forwarded[1].input
+  assert.deepEqual(retry.slice(1), [task, ...current.slice(-2)])
+  assert.ok(retry[0].content[0].text.length <= 2000)
+  assert.match(retry[0].content[0].text, /original goal.*result 12/s)
+  assert.doesNotMatch(retry[0].content[0].text, /past conversation|current task/)
+  current.push({ type: "function_call_output", call_id: "late", output: "late result" })
+  await send({ input: [...input, ...current] }, { "session-id": "old" })
+  assert.deepEqual(forwarded[2].input.slice(1), [task, ...current])
+})
+
+test("lossless handoff keeps one archive even above the normal threshold and reuses Magpie's session", async (t) => {
+  const { send, forwarded } = await testTransport(t, { digest: "lossless" }, (body, headers) =>
+    headers.has("session-id") ? Response.json({ ok: true }) : invalidRequest(sessionLimit))
+  const body = responseTurns(100)
+  const attachment = { type: "input_image", image_url: "data:image/png;base64,AAAA" }
+  body.input[0].content.push(attachment)
+  const headers = { "x-magpie-session": "local" }
+  await send({ ...body, prompt_cache_key: "old-key" }, headers)
+  const retry = forwarded[1]
+  assert.equal(retry.input.length, 2)
+  assert.deepEqual(retry.input[1], body.input.at(-1))
+  const content = retry.input[0].content
+  const archived = JSON.parse(content[1].text)
+  assert.equal(archived.length, body.input.length - 1)
+  assert.equal(archived[0].content[1].archived_attachment, 1)
+  assert.deepEqual(content.at(-1), attachment)
+  await send({ ...body, prompt_cache_key: "new-key" }, headers)
+  assert.equal(forwarded.length, 3)
+  assert.equal(forwarded[2].prompt_cache_key, retry.prompt_cache_key)
+  assert.deepEqual(forwarded[2].input, retry.input)
+})
+
+test("chat handoff preserves system rules, rebases edited history and leaves independent cache keys alone", async (t) => {
+  const { send, forwarded } = await testTransport(t, { rotateCacheKey: false }, (body, headers) =>
+    headers.get("session-id") === "old" ? invalidRequest(sessionLimit) : Response.json({ ok: true }))
+  const messages = [
+    { role: "system", content: "rules" }, { role: "user", content: "original task" },
+    { role: "assistant", content: "progress" }, { role: "user", content: "latest" },
+    { role: "assistant", tool_calls: [{ id: "a", function: { name: "read", arguments: "{}" } }] },
+    { role: "tool", tool_call_id: "a", content: "result" },
+  ]
+  const body = { messages, prompt_cache_key: "cache" }
+  await send(body, { "session-id": "old" })
+  const retry = forwarded[1]
+  assert.equal(retry.prompt_cache_key, "cache")
+  assert.deepEqual(retry.messages[0], messages[0])
+  assert.match(retry.messages[1].content, /original task.*progress/s)
+  assert.deepEqual(retry.messages.slice(2), messages.slice(3))
+  messages.splice(1, 2, { role: "user", content: "revised task" })
+  await send(body, { "session-id": "old" })
+  assert.match(forwarded[2].messages[1].content, /revised task/)
+  assert.doesNotMatch(JSON.stringify(forwarded[2]), /original task/)
+  assert.deepEqual(forwarded[2].messages.slice(2), messages.slice(2))
 })
 
 test("concurrent failures share one successor, isolated from other conversations", async (t) => {
@@ -228,7 +358,7 @@ test("Codex compaction streams a local summary before folding and replays Magpie
   assert.doesNotMatch(summary, /developer instruction|Create the handoff|turn-guard-checkpoint/)
   assert.equal(forwarded.length, 0)
 
-  const replay = { type: "compaction", encrypted_content: "magpie1:" + Buffer.from(summary).toString("base64url") }
+  const replay = magpieSummary(summary)
   const followUp = { role: "user", content: "Continue" }
   await send({ model: body.model, input: [replay, followUp] })
   assert.equal(forwarded.length, 1)

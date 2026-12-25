@@ -19,9 +19,9 @@ Enter your API key only in Magpie's interactive login prompt. Do not put it in s
 
 Once a request exceeds 85 model turns, the plugin folds the oldest 55 turns into a checkpoint. It keeps at least 30 recent turns verbatim and reuses that checkpoint until the next threshold. If the gateway still returns a turn-limit error, it tries an emergency fold and one retry. The setting page exposes threshold, mode, and logging options. Set `turnGuard.maxTurns` to a value from 20 to 98.
 
-Pirten also counts API calls across the lifetime of a session, including calls made before a local compaction. When Pirten reports that the session has reached its 100-call limit, Turn Guard starts a new upstream session and retries the rejected request once. The handoff uses the configured summary or archive and keeps the latest `emergencyKeepTurns` turns intact (12 by default). Shorter conversations carry over in full.
+Pirten counts API calls across the lifetime of a session, including calls made before a local compaction. When Pirten reports the 100-call limit, Turn Guard requests a new upstream session and retries once. It starts with a bounded summary of completed work, the current user request and any active tool calls and results. With lossless mode selected, the handoff uses an archive instead. `emergencyKeepTurns` controls the separate history turn-limit retry.
 
-The plugin keeps the session mapping in memory. Concurrent and subsequent calls with the same client session ID share the new upstream session. If the retry also fails, the client receives that error. For a manual handoff, follow [Pirten's session handoff guide](https://free.pirten.com/handoff).
+Codex may replay dozens of older user messages alongside its last summary. Turn Guard uses that summary once and adds subsequent work. It keeps the upstream session ID and the handoff boundary in memory so that later requests append to the same handoff. A new compaction or an edit to the earlier history causes the plugin to rebuild the handoff. If the retry also fails, the client receives the upstream error. For a manual handoff, follow [Pirten's session handoff guide](https://free.pirten.com/handoff).
 
 ## Codex compaction
 

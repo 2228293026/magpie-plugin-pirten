@@ -14,8 +14,8 @@
       <div class="hero-text">
         <h1>Pirten 百轮守护 <span id="status-pill" class="pill">已启用</span></h1>
         <p class="subtitle">
-          Pirten 每个会话累计最多调用 100 次。收到次数已满的提示后，插件会把任务交接到新的 Pirten 会话并重试一次。
-          Codex 手动或自动压缩时，插件在本地生成交接摘要。
+          Pirten 每个会话累计最多调用 100 次，Codex 本地压缩后继续计数。
+          达到上限时，插件会用摘要或归档、当前指令和进行中的工具调用开启新会话，重试一次。
         </p>
       </div>
       <label class="switch">
@@ -86,7 +86,7 @@
         <div class="field">
           <label for="emergency-keep">紧急折叠保留轮数（2–60）</label>
           <input type="number" id="emergency-keep" min="2" max="60" step="1" value="12">
-          <p class="hint">紧急折叠和新会话交接时原样保留的最近轮数。</p>
+          <p class="hint">网关提示历史轮数超限时，紧急折叠原样保留的最近轮数。</p>
         </div>
         <div class="field">
           <label for="max-digest">摘要长度上限（2000–60000）</label>

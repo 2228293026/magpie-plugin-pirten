@@ -3,6 +3,7 @@
 // Pirten 是 OpenAI Responses 兼容接口。客户端请求使用全量历史回放；在超过
 // 100 轮之前压缩旧历史，避免命中网关的会话轮数硬限制。
 
+import { createHash } from "node:crypto"
 import { BASE_URL, DEFAULT_USER_AGENT, fetchModelRows, modelCatalog } from "./opencode-config.mjs"
 import { compactionResponse, expandMagpieSummary, isCompactionRequest } from "./compaction.mjs"
 import { applySession, nextSession, sessionKey } from "./session.mjs"
@@ -37,7 +38,7 @@ function itemText(item) {
 }
 
 // 把 Responses 请求体（已解析的对象）改写成网关能接受的形式，原地修改。
-function normalizeResponsesObject(body, expandSummaries = false) {
+function normalizeResponsesObject(body) {
   // 网关没有 store 链，previous_response_id 一律被拒。
   if ("previous_response_id" in body) delete body.previous_response_id
   body.store = false
@@ -52,11 +53,11 @@ function normalizeResponsesObject(body, expandSummaries = false) {
         if (t) systemParts.push(t)
         continue
       }
-      kept.push(expandSummaries ? expandMagpieSummary(item) : item)
+      kept.push(item)
     }
-    if (expandSummaries || systemParts.length) body.input = kept
     if (systemParts.length) {
       if (kept.length) {
+        body.input = kept
         body.instructions = [body.instructions, ...systemParts].filter(Boolean).join("\n\n")
       } else {
         // 网关要求 input 里至少有 user 内容；只有 system 时降级成一条 user 消息。
@@ -421,6 +422,9 @@ function collectResponsesContext(foldedItems) {
     if (isResponsesMessage(item, "user")) {
       const t = partsText(item.content, 1200)
       if (t) userTexts.push(t)
+    } else if (item.type === "agent_message") {
+      const t = partsText(item.content, 600)
+      if (t) assistantTexts.push("[协作消息] " + t)
     } else if (isResponsesMessage(item, "assistant")) {
       const t = partsText(item.content, 600)
       if (t) assistantTexts.push(t)
@@ -441,28 +445,33 @@ function collectResponsesContext(foldedItems) {
   return { userTexts, assistantTexts, toolLogs, files }
 }
 
+const SUMMARY_TITLE = "会话交接摘要（历史记录，按最新用户要求继续）"
+
 // Codex 在上次摘要之前还会回放旧的用户消息。只追加之后的新内容，
 // 避免把已有摘要当成普通用户消息再次截到 1200 字符。
-function buildCompactionSummary(history, maxChars) {
-  const title = "会话交接摘要（历史记录，按最新用户要求继续）"
+function latestSummary(history) {
   const codexPrefix = "Another language model started to solve this problem and produced a summary"
-  let previous = ""
-  let start = 0
   for (let i = history.length - 1; i >= 0; i--) {
     const item = history[i]
     const fromMagpie = item?.type === "compaction"
     if (!fromMagpie && !isResponsesMessage(item, "user")) continue
-    const text = itemText(expandMagpieSummary(item))
-    if (!fromMagpie && !text.startsWith(codexPrefix)) continue
-    const marker = text.indexOf(title)
-    if (marker < 0) continue
-    previous = text.slice(marker + title.length).trim()
-    start = i + 1
-    break
+    const expanded = expandMagpieSummary(item)
+    if (fromMagpie && expanded === item) continue
+    const text = itemText(expanded)
+    const marker = text.indexOf(SUMMARY_TITLE)
+    if (!fromMagpie && (marker < 0 || !text.startsWith(codexPrefix))) continue
+    const previous = marker < 0 ? text : text.slice(marker + SUMMARY_TITLE.length).trim()
+    return { previous, start: i + 1 }
   }
+  return { previous: "", start: 0 }
+}
 
-  const items = expandArchives(history.slice(start), unpackResponsesArchive).map(expandMagpieSummary)
-  const { userTexts, assistantTexts, files, toolLogs } = collectResponsesContext(items)
+function buildCompactionSummary(history, maxChars, chat = false) {
+  const { previous, start } = latestSummary(history)
+  const items = expandArchives(history.slice(start), chat ? unpackChatArchive : unpackResponsesArchive)
+  const { userTexts, assistantTexts, files, toolLogs } = chat
+    ? collectChatContext(items)
+    : collectResponsesContext(items.map(expandMagpieSummary))
   const sections = []
   if (previous) sections.push({ heading: "\n\n", text: previous })
   for (const [name, lines] of [
@@ -475,17 +484,17 @@ function buildCompactionSummary(history, maxChars) {
   }
 
   // 给每个非空部分留出空间，短的部分按实际长度分配，剩余预算留给长的部分。
-  let budget = maxChars - title.length
+  let budget = maxChars - SUMMARY_TITLE.length
   for (const section of sections) budget -= section.heading.length
   const byLength = [...sections].sort((a, b) => a.text.length - b.text.length)
   for (const [index, section] of byLength.entries()) {
     section.text = clipText(section.text, Math.floor(budget / (byLength.length - index)))
     budget -= section.text.length
   }
-  return title + sections.map(({ heading, text }) => heading + text).join("")
+  return SUMMARY_TITLE + sections.map(({ heading, text }) => heading + text).join("")
 }
 
-function buildChatDigest(foldedMsgs, meta, opts) {
+function collectChatContext(foldedMsgs) {
   const userTexts = []
   const assistantTexts = []
   const toolLogs = []
@@ -515,7 +524,7 @@ function buildChatDigest(foldedMsgs, meta, opts) {
       }
     }
   }
-  return renderDigest({ userTexts, assistantTexts, toolLogs, files }, meta, opts)
+  return { userTexts, assistantTexts, toolLogs, files }
 }
 
 // 折叠后前缀变了，轮换缓存键，避免和旧前缀的缓存条目冲突。
@@ -528,7 +537,7 @@ function rotateCacheKey(body, opts, meta) {
 // 在折叠时被悄悄吞掉。它们不是模型输出，不影响轮数。
 function isKnownResponsesItem(item) {
   if (!item || typeof item !== "object") return false
-  if (MODEL_ITEM_TYPES.has(item.type) || OUTPUT_ITEM_TYPES.has(item.type)) return true
+  if (MODEL_ITEM_TYPES.has(item.type) || OUTPUT_ITEM_TYPES.has(item.type) || item.type === "agent_message") return true
   return (item.type === "message" || item.type === undefined) && typeof item.role === "string"
 }
 
@@ -637,6 +646,93 @@ function buildChatArchiveMessage(foldedMsgs) {
   return { role: "user", content: `${ARCHIVE_HEADER}\n\n${JSON.stringify(foldedMsgs)}` }
 }
 
+// 并行工具的结果可能在交接后的请求才到达。若有跨界的结果，连同发起调用的整组输出一起保留。
+function includePendingCalls(items, start, cut, isModel) {
+  const outputs = new Map()
+  for (const [i, item] of items.entries()) {
+    if (isResponsesOutputItem(item) && item.call_id) outputs.set(item.call_id, i)
+    if (isChatOutputMessage(item) && item.tool_call_id) outputs.set(item.tool_call_id, i)
+  }
+  for (let i = cut - 1; i >= start; i--) {
+    const item = items[i]
+    const responseCall = isResponsesCallItem(item) && outputs.get(item.call_id) >= cut
+    const chatCall = Array.isArray(item?.tool_calls) && item.tool_calls.some((call) => outputs.get(call?.id) >= cut)
+    if (!responseCall && !chatCall) continue
+    cut = i
+    while (cut > start && isModel(items[cut - 1])) cut--
+  }
+  return cut
+}
+
+// 累计调用已满时交接任务。与按回复轮数折叠不同，第一条模型回复之前
+// 也可能有几十条已压缩的用户消息，甚至一条模型回复也没有。
+function handoffBoundary(items, handoff, chat) {
+  const { start } = latestSummary(items)
+  const fingerprint = (end) => createHash("sha256").update(JSON.stringify(items.slice(0, end))).digest("hex")
+  const saved = handoff.boundary
+  const isModel = chat ? isChatModelMessage : isResponsesModelItem
+  // 宿主会在每次请求中重发整段历史。追加时沿用交接点，压缩或改写后重新定位。
+  const appended = saved && saved.cut >= start && saved.cut <= items.length && saved.hash === fingerprint(saved.cut)
+  let user, cut
+  if (appended) {
+    user = saved.user
+    cut = saved.cut
+  } else {
+    user = items.findLastIndex((item, i) => i >= start && item?.role === "user" && !isEnvironment(item))
+    const { turns } = segmentTurns(items, isModel, chat ? isChatOutputMessage : isResponsesOutputItem)
+    cut = Math.max(start, user, turns.at(-1)?.modelStart ?? 0)
+  }
+  cut = includePendingCalls(items, start, cut, isModel)
+  if (appended && cut === saved.cut) return saved
+  handoff.boundary = { cut, user, hash: fingerprint(cut) }
+  return handoff.boundary
+}
+
+function isEnvironment(item) {
+  return item?.role === "user" && itemText(item).trimStart().startsWith("<environment_context>")
+}
+
+// 先分出交接前缀，只对之后新增的轮次执行常规折叠，避免立即展开刚生成的无损归档。
+function takeHandoffPrefix(body, handoff, opts) {
+  const chat = !Array.isArray(body.input)
+  const field = chat ? "messages" : "input"
+  const items = body[field]
+  if (!Array.isArray(items) || !items.length) return
+  const { cut, user } = handoffBoundary(items, handoff, chat)
+  const past = []
+  const kept = []
+  const instructions = []
+  const known = chat ? isKnownChatMessage : isKnownResponsesItem
+  for (let i = 0; i < cut; i++) {
+    const item = items[i]
+    if (item?.role === "system" || item?.role === "developer") {
+      instructions.push(item)
+    } else if (i === user || isEnvironment(item)) {
+      kept.push(item)
+    } else if (opts.digest === "summary" && !known(item) && expandMagpieSummary(item) === item) {
+      kept.push(item)
+    } else {
+      past.push(item)
+    }
+  }
+  if (!past.length) return
+
+  let checkpoint
+  if (opts.digest === "lossless") {
+    checkpoint = chat
+      ? buildChatArchiveMessage(expandArchives(past, unpackChatArchive))
+      : buildResponsesArchiveItem(expandArchives(past, unpackResponsesArchive).map(expandMagpieSummary))
+  } else {
+    const text = buildCompactionSummary(past, opts.maxDigestChars, chat)
+    checkpoint = chat
+      ? { role: "user", content: text }
+      : { type: "message", role: "user", content: [{ type: "input_text", text }] }
+  }
+  body[field] = kept.concat(items.slice(cut))
+  debugLog(opts, "会话交接：汇总 " + past.length + " 项，保留 " + body[field].length + " 项")
+  return { field, items: instructions.concat(checkpoint) }
+}
+
 // 返回 { body, totalTurns, cutTurns, epoch }；没到阈值或形态不对返回 null。
 function foldResponses(body, opts, emergency) {
   if (!Array.isArray(body.input) || body.input.length === 0) return null
@@ -715,7 +811,7 @@ function foldChat(body, opts, emergency) {
   const lossless = opts.digest === "lossless"
   const archiveMsg = lossless
     ? buildChatArchiveMessage(foldedMsgs)
-    : { role: "user", content: buildChatDigest(foldedMsgs, meta, opts) }
+    : { role: "user", content: renderDigest(collectChatContext(foldedMsgs), meta, opts) }
   const retained = lossless ? [] : foldedMsgs.filter((msg) => !isKnownChatMessage(msg))
   const next = {
     ...body,
@@ -770,21 +866,24 @@ function prepareRequest(text, opts, { headers, handoffs, newSession, emergency =
   }
 
   const isResponses = "input" in body
-  if (isResponses) normalizeResponsesObject(body, opts.enabled)
-  const folded = foldRequestHistory(body, opts, emergency)
-  const outgoing = folded ?? body
   let session
   if (opts.enabled && handoffs && (isResponses || Array.isArray(body.messages))) {
     // 从未轮换缓存键的原始请求取会话标识。只改发往 Pirten 的副本。
     const key = sessionKey(body, headers)
-    const id = newSession ?? handoffs.get(key)
-    session = { key, id }
-    if (id) {
-      headers = new Headers(headers)
-      applySession(outgoing, headers, key, id, opts.rotateCacheKey)
-    }
+    session = { key, handoff: newSession ?? handoffs.get(key) }
   }
-  if (isResponses || folded || session?.id) text = JSON.stringify(outgoing)
+  if (isResponses) normalizeResponsesObject(body)
+  // 保留原始 compaction 条目至交接点确定，随后再展开剩余的 Magpie 摘要。
+  const prefix = session?.handoff && takeHandoffPrefix(body, session.handoff, opts)
+  if (opts.enabled && Array.isArray(body.input)) body.input = body.input.map(expandMagpieSummary)
+  const folded = foldRequestHistory(body, opts, emergency)
+  const outgoing = folded ?? body
+  if (prefix) outgoing[prefix.field] = prefix.items.concat(outgoing[prefix.field])
+  if (session?.handoff) {
+    headers = new Headers(headers)
+    applySession(outgoing, headers, session.key, session.handoff.id, opts.rotateCacheKey)
+  }
+  if (isResponses || folded || session?.handoff) text = JSON.stringify(outgoing)
   return { text, headers, session }
 }
 
@@ -880,10 +979,10 @@ async function handleTurnLimit(res, { send, request, originalText, headers, hand
   const kind = limitKind(peek)
   if (!kind) return res
   if (kind === "session") {
-    const { key, id } = request.session
-    const newSession = nextSession(handoffs, key, id)
-    debugLog(turnGuard, "会话累计调用已满，将原始历史交接到新会话并重试一次")
-    return send(prepareRequest(originalText, turnGuard, { headers, handoffs, newSession, emergency: true }))
+    const { key, handoff } = request.session
+    const newSession = nextSession(handoffs, key, handoff)
+    debugLog(turnGuard, "会话累计调用已满，交接当前任务并重试一次")
+    return send(prepareRequest(originalText, turnGuard, { headers, handoffs, newSession }))
   }
 
   // 历史轮数超限时保留原有流程，同一段历史最多交给宿主压缩一次。
