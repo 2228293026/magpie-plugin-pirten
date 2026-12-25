@@ -44,7 +44,9 @@ export function expandMagpieSummary(item) {
   }
 }
 
-export function compactionResponse({ model, stream }, text) {
+// 本地压缩和需要用户开启新会话的提示都要发出完整的 Responses 事件，
+// 否则 Magpie 打开事件流后再返回 400 会让 Codex 连续重连。
+export function localResponse({ model, stream }, text) {
   const id = crypto.randomUUID().replaceAll("-", "")
   const part = { type: "output_text", text, annotations: [] }
   const item = { type: "message", id: "msg_" + id, role: "assistant", status: "completed", content: [part] }
@@ -75,3 +77,5 @@ export function compactionResponse({ model, stream }, text) {
   ).join("")
   return new Response(sse, { headers: { "content-type": "text/event-stream" } })
 }
+
+export { localResponse as compactionResponse }

@@ -21,7 +21,17 @@ Once a request exceeds 85 model turns, the plugin folds the oldest 55 turns into
 
 Pirten counts API calls across the lifetime of a session, including calls made before a local compaction. When Pirten reports the 100-call limit, Turn Guard requests a new upstream session and retries once. It starts with a bounded summary of completed work, the current user request and any active tool calls and results. With lossless mode selected, the handoff uses an archive instead. `emergencyKeepTurns` controls the separate history turn-limit retry.
 
-Codex may replay dozens of older user messages alongside its last summary. Turn Guard uses that summary once and adds subsequent work. It keeps the upstream session ID and the handoff boundary in memory so that later requests append to the same handoff. A new compaction or an edit to the earlier history causes the plugin to rebuild the handoff. If the retry also fails, the client receives the upstream error. For a manual handoff, follow [Pirten's session handoff guide](https://free.pirten.com/handoff).
+Codex may replay dozens of older user messages alongside its last summary. Turn Guard uses that summary once and adds subsequent work. It keeps the upstream session ID, window and handoff boundary in memory so that later requests append to the same handoff. A new compaction or an edit to the earlier history causes the plugin to rebuild the handoff.
+
+## Continuing in a new Codex session
+
+If Pirten returns the cumulative call limit again on the retry, the plugin ends the stream with a local handoff notice. The task is paused. Other upstream errors pass through to the client.
+
+1. In the affected session, send `Pirten 交接` as a message by itself. This creates a local summary. Skip this step if you already received the handoff notice.
+2. Copy the entire `Pirten 续接 …` line, then run `/new` in the same project with the Pirten plugin selected.
+3. Paste that line as the first message. The plugin supplies the saved summary and asks the model to resume the work.
+
+Each command is specific to one handoff. Use it within one hour on the same running plugin and account. The plugin holds up to 64 summaries in memory. A successful claim binds the summary to that new session for history replay. If the plugin reloads or the command expires, send `Pirten 交接` again in the original session. The manual handoff uses the same bounded text summary as Codex compaction. [Pirten's handoff guide](https://free.pirten.com/handoff)
 
 ## Codex compaction
 

@@ -5,7 +5,7 @@
 
 import { createHash } from "node:crypto"
 import { BASE_URL, DEFAULT_USER_AGENT, fetchModelRows, modelCatalog } from "./opencode-config.mjs"
-import { compactionResponse, expandMagpieSummary, isCompactionRequest } from "./compaction.mjs"
+import { expandMagpieSummary, isCompactionRequest, localResponse } from "./compaction.mjs"
 import { applySession, nextSession, sessionKey } from "./session.mjs"
 
 // Pirten provider plugin.
@@ -446,20 +446,141 @@ function collectResponsesContext(foldedItems) {
 }
 
 const SUMMARY_TITLE = "会话交接摘要（历史记录，按最新用户要求继续）"
+const CODEX_SUMMARY_PREFIX = "Another language model started to solve this problem and produced a summary"
+const HANDOFF_COMMAND = "Pirten 交接"
+const RESUME_PREFIX = "Pirten 续接 "
+const RESUME_COMMAND = /^Pirten 续接 [0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
+const NOTICE_TITLE = "【Pirten 百轮守护 · 本地交接提示】"
+const RESUME_TTL_MS = 60 * 60 * 1000
+const MAX_RESUMES = 64
+
+function isCodexRequest(body, headers) {
+  return Array.isArray(body.input) && Boolean(body.client_metadata?.["x-codex-turn-metadata"] ||
+    headers.has("x-codex-turn-metadata") || headers.has("x-codex-window-id") ||
+    headers.get("x-magpie-caller-agent") === "codex")
+}
+
+// Codex 经 Magpie 发送时，相邻的环境块、用户指令和压缩摘要可能在同一个
+// message 的多个 input_text 中。仅拆分可识别的边界，图片仍跟随原始正文。
+function splitCodexContext(input) {
+  const items = []
+  for (const item of input) {
+    const parts = item?.content
+    if (!isResponsesMessage(item, "user") || !Array.isArray(parts) || parts.length < 2) {
+      items.push(item)
+      continue
+    }
+    let start = 0
+    for (const [index, part] of parts.entries()) {
+      if (part?.type !== "input_text" || typeof part.text !== "string") continue
+      const text = part.text.trim()
+      const boundary = text.startsWith("<environment_context>") || text.startsWith(CODEX_SUMMARY_PREFIX) ||
+        text === HANDOFF_COMMAND || RESUME_COMMAND.test(text)
+      if (!boundary) continue
+      if (start < index) items.push({ type: "message", role: "user", content: parts.slice(start, index) })
+      items.push({ type: "message", role: "user", content: [part] })
+      start = index + 1
+    }
+    if (start < parts.length) items.push(start ? { ...item, content: parts.slice(start) } : item)
+  }
+  return items
+}
+
+// 主动交接或 Pirten 再次拒绝自动交接时，把摘要暂存在当前登录的插件实例里。
+// 只有用户把完整指令发到另一个 Codex 会话后，才会把它交给该会话。
+function offerResume(body, source, resumes, opts, rejected) {
+  const summary = buildCompactionSummary(body.input, opts.maxDigestChars)
+  const command = RESUME_PREFIX + crypto.randomUUID()
+  if (resumes.size >= MAX_RESUMES) {
+    const oldest = resumes.keys().next().value
+    clearTimeout(resumes.get(oldest).timer)
+    resumes.delete(oldest)
+  }
+  const timer = setTimeout(() => resumes.delete(command), RESUME_TTL_MS)
+  timer.unref?.()
+  resumes.set(command, { source, summary, target: null, pending: null, inFlight: 0, timer })
+  return localResponse(body, [
+    NOTICE_TITLE,
+    rejected ? "Pirten 两次返回单会话累计调用上限，本轮任务已暂停。插件已在本地生成交接摘要。" : "插件已在本地生成交接摘要。",
+    "请先复制下面一行，在同一项目输入 /new，再把它作为新会话的第一条消息发送。",
+    command,
+    "请在一小时内使用，期间保持 Magpie 插件运行。",
+  ].join("\n\n"))
+}
+
+function handleResumeCommands(body, session, resumes, opts) {
+  const { key } = session
+  const input = body.input
+  const current = input.findLastIndex(item => isResponsesModelItem(item) || isResponsesMessage(item, "user") || item?.type === "compaction")
+  const { start } = latestSummary(input)
+  const kept = []
+  let manual = false
+  for (const [index, item] of input.entries()) {
+    // Codex 会回放插件提示和指令，它们只供本地使用。
+    if (isResponsesMessage(item, "assistant") && itemText(item).startsWith(NOTICE_TITLE)) continue
+    const text = isResponsesMessage(item, "user") ? itemText(item).trim() : ""
+    if (text === HANDOFF_COMMAND && key) {
+      if (index === current) manual = true
+      continue
+    }
+    if (!RESUME_COMMAND.test(text)) {
+      kept.push(item)
+      continue
+    }
+    // 压缩后的最新摘要已经覆盖了更早的续接指令。
+    if (index < start) continue
+    const entry = resumes.get(text)
+    if (!key || !entry || (entry.target && entry.target !== key) || (entry.pending && entry.pending !== key)) {
+      if (index !== current) continue
+      return localResponse(body, "这条 Pirten 续接指令已失效或已被其他会话使用。请回到原会话发送“Pirten 交接”，获取新的交接提示。")
+    }
+    if (!entry.target) {
+      if (index !== current) continue
+      if (key === entry.source || kept.some(isResponsesModelItem)) {
+        return localResponse(body, "请先输入 /new，再将 Pirten 续接指令作为新会话的第一条消息发送。")
+      }
+      // 首次请求成功才绑定新会话。503、网络中断时同一条指令仍然可用。
+      session.claim = entry
+    }
+    // 使用 Magpie 的摘要格式，让后续 /compact 能完整继承交接摘要。
+    kept.push({ type: "compaction", encrypted_content: "magpie1:" + Buffer.from(entry.summary).toString("base64url") })
+    kept.push({ role: "user", content: [{ type: "input_text", text: "请根据交接摘要继续未完成的任务，先核对当前进度。" }] })
+  }
+  body.input = kept
+  if (manual) return offerResume(body, key, resumes, opts, false)
+}
+
+// 同一新会话可有多个并发请求。第一个成功的响应确认归属，全部失败则释放占用。
+async function sendWithResume(session, send) {
+  const claim = session?.claim
+  if (!claim) return send()
+  claim.pending = session.key
+  claim.inFlight++
+  try {
+    const response = await send()
+    if (response.ok) {
+      clearTimeout(claim.timer)
+      claim.target = session.key
+    }
+    return response
+  } finally {
+    claim.inFlight--
+    if (claim.inFlight === 0) claim.pending = null
+  }
+}
 
 // Codex 在上次摘要之前还会回放旧的用户消息。只追加之后的新内容，
 // 避免把已有摘要当成普通用户消息再次截到 1200 字符。
 function latestSummary(history) {
-  const codexPrefix = "Another language model started to solve this problem and produced a summary"
   for (let i = history.length - 1; i >= 0; i--) {
     const item = history[i]
     const fromMagpie = item?.type === "compaction"
     if (!fromMagpie && !isResponsesMessage(item, "user")) continue
     const expanded = expandMagpieSummary(item)
     if (fromMagpie && expanded === item) continue
-    const text = itemText(expanded)
+    const text = itemText(expanded).trimStart()
     const marker = text.indexOf(SUMMARY_TITLE)
-    if (!fromMagpie && (marker < 0 || !text.startsWith(codexPrefix))) continue
+    if (!fromMagpie && (marker < 0 || !text.startsWith(CODEX_SUMMARY_PREFIX))) continue
     const previous = marker < 0 ? text : text.slice(marker + SUMMARY_TITLE.length).trim()
     return { previous, start: i + 1 }
   }
@@ -689,7 +810,9 @@ function handoffBoundary(items, handoff, chat) {
 }
 
 function isEnvironment(item) {
-  return item?.role === "user" && itemText(item).trimStart().startsWith("<environment_context>")
+  if (item?.role !== "user") return false
+  const text = itemText(item).trim()
+  return text.startsWith("<environment_context>") && text.endsWith("</environment_context>")
 }
 
 // 先分出交接前缀，只对之后新增的轮次执行常规折叠，避免立即展开刚生成的无损归档。
@@ -844,7 +967,7 @@ function debugLog(opts, message) {
 //
 // log 打开时**每条路径**都打一行（解析失败、已关闭、未识别形态也算）：
 // 一行都没有就说明请求根本没走本插件的 loader.fetch，而不是计数或阈值的问题。
-function prepareRequest(text, opts, { headers, handoffs, newSession, emergency = false } = {}) {
+function prepareRequest(text, opts, { headers, handoffs, resumes, newSession, emergency = false } = {}) {
   let body
   try {
     body = JSON.parse(text)
@@ -857,21 +980,32 @@ function prepareRequest(text, opts, { headers, handoffs, newSession, emergency =
     return { text, headers }
   }
 
-  if (opts.enabled && headers && isCompactionRequest(body, headers)) {
-    // 最后一项是宿主的摘要指令。先汇总完整历史，避免先折叠造成二次截断。
-    const history = body.input.slice(0, -1)
-    const summary = buildCompactionSummary(history, opts.maxDigestChars)
-    debugLog(opts, `Codex 本地压缩：${history.length} 项 → ${summary.length} 字符`)
-    return { response: compactionResponse(body, summary) }
-  }
-
   const isResponses = "input" in body
   let session
   if (opts.enabled && handoffs && (isResponses || Array.isArray(body.messages))) {
     // 从未轮换缓存键的原始请求取会话标识。只改发往 Pirten 的副本。
     const key = sessionKey(body, headers)
-    session = { key, handoff: newSession ?? handoffs.get(key) }
+    session = { key, handoff: newSession ?? handoffs.get(key), codex: isCodexRequest(body, headers) }
   }
+  const compacting = opts.enabled && headers && isCompactionRequest(body, headers)
+  const hasCommands = resumes && session?.codex && (text.includes(HANDOFF_COMMAND) || text.includes(RESUME_PREFIX))
+  if ((session?.handoff || compacting || hasCommands) && Array.isArray(body.input)) {
+    body.input = splitCodexContext(body.input)
+  }
+  if (hasCommands) {
+    const response = handleResumeCommands(body, session, resumes, opts)
+    if (response) return { response }
+    // 重试与再次交接使用已经还原的历史，避免在等待网络时再次兑换指令。
+    session.restored = JSON.stringify(body)
+  }
+  if (compacting) {
+    // 最后一项是宿主的摘要指令。先汇总完整历史，避免先折叠造成二次截断。
+    const history = body.input.slice(0, -1)
+    const summary = buildCompactionSummary(history, opts.maxDigestChars)
+    debugLog(opts, `Codex 本地压缩：${history.length} 项 → ${summary.length} 字符`)
+    return { response: localResponse(body, summary) }
+  }
+
   if (isResponses) normalizeResponsesObject(body)
   // 保留原始 compaction 条目至交接点确定，随后再展开剩余的 Magpie 摘要。
   const prefix = session?.handoff && takeHandoffPrefix(body, session.handoff, opts)
@@ -881,7 +1015,7 @@ function prepareRequest(text, opts, { headers, handoffs, newSession, emergency =
   if (prefix) outgoing[prefix.field] = prefix.items.concat(outgoing[prefix.field])
   if (session?.handoff) {
     headers = new Headers(headers)
-    applySession(outgoing, headers, session.key, session.handoff.id, opts.rotateCacheKey)
+    applySession(outgoing, headers, session.key, session.handoff, opts.rotateCacheKey)
   }
   if (isResponses || folded || session?.handoff) text = JSON.stringify(outgoing)
   return { text, headers, session }
@@ -974,7 +1108,7 @@ function resetEscalations() {
 }
 
 // 单次请求最多重试一次。会话已满时，即使历史刚压缩过，也要开启新的上游会话。
-async function handleTurnLimit(res, { send, request, originalText, headers, handoffs, turnGuard }) {
+async function handleTurnLimit(res, { send, request, originalText, headers, handoffs, resumes, turnGuard }) {
   const peek = await res.clone().text()
   const kind = limitKind(peek)
   if (!kind) return res
@@ -982,7 +1116,14 @@ async function handleTurnLimit(res, { send, request, originalText, headers, hand
     const { key, handoff } = request.session
     const newSession = nextSession(handoffs, key, handoff)
     debugLog(turnGuard, "会话累计调用已满，交接当前任务并重试一次")
-    return send(prepareRequest(originalText, turnGuard, { headers, handoffs, newSession }))
+    const history = request.session.restored ?? originalText
+    const next = prepareRequest(history, turnGuard, { headers, handoffs, newSession })
+    const retry = await send(next)
+    if (retry.status !== 400 || !key || !request.session.codex || limitKind(await retry.clone().text()) !== "session") return retry
+    debugLog(turnGuard, "交接重试仍达上限，生成本地续接指令")
+    const body = JSON.parse(history)
+    body.input = splitCodexContext(body.input)
+    return offerResume(body, key, resumes, turnGuard, true)
   }
 
   // 历史轮数超限时保留原有流程，同一段历史最多交给宿主压缩一次。
@@ -1174,6 +1315,7 @@ export const PirtenPlugin = async (input, options) => {
       async loader(getAuth) {
         const auth = await getAuth()
         if (auth?.type !== "api" || !auth.key) return {}
+        const resumes = new Map()
         return {
           baseURL: baseUrl,
           apiKey: auth.key,
@@ -1196,16 +1338,18 @@ export const PirtenPlugin = async (input, options) => {
             const originalText = bodyIsText ? body : new TextDecoder().decode(body)
             // 规范化、折叠或会话交接都会改变字节数，交给 fetch 按实际请求重新计算。
             headers.delete("content-length")
-            const request = prepareRequest(originalText, turnGuard, { headers, handoffs })
+            const request = prepareRequest(originalText, turnGuard, { headers, handoffs, resumes })
             if (request.response) return request.response
             const send = (outgoing) => fetch(input, {
               ...init,
               headers: outgoing.headers,
               body: encodeBody(outgoing.text, bodyIsText),
             })
-            const res = await send(request)
-            if (res.status !== 400 || !request.session) return res
-            return handleTurnLimit(res, { send, request, originalText, headers, handoffs, turnGuard })
+            return sendWithResume(request.session, async () => {
+              const res = await send(request)
+              if (res.status !== 400 || !request.session) return res
+              return handleTurnLimit(res, { send, request, originalText, headers, handoffs, resumes, turnGuard })
+            })
           },
         }
       },

@@ -15,7 +15,7 @@
         <h1>Pirten 百轮守护 <span id="status-pill" class="pill">已启用</span></h1>
         <p class="subtitle">
           Pirten 每个会话累计最多调用 100 次，Codex 本地压缩后继续计数。
-          达到上限时，插件会用摘要或归档、当前指令和进行中的工具调用开启新会话，重试一次。
+          达到上限时，插件会自动交接并重试一次。再次遇到上限时，Codex 会收到本地续接指令。
         </p>
       </div>
       <label class="switch">
@@ -23,6 +23,11 @@
         <span>启用守护</span>
       </label>
     </header>
+
+    <p class="hint">
+      在原会话单独发送 <code>Pirten 交接</code>，复制返回的 <code>Pirten 续接 …</code> 整行。
+      在同一项目输入 <code>/new</code>，一小时内将它作为首条消息发送。交接摘要保存在当前插件的内存中。
+    </p>
 
     <section class="card">
       <h2>历史轮数超限时怎么办</h2>
