@@ -557,6 +557,25 @@ test("other quotas and a disabled guard do not start a new session", async (t) =
   assert.equal(disabled.forwarded.length, 1)
 })
 
+test("429 only hands off an explicit cumulative session limit and preserves other rate limits", async (t) => {
+  const replies = ["账号每日累计调用已达 100 次上限", "每分钟 20 轮上限", sessionLimit, sessionLimit]
+  const { send, forwarded } = await testTransport(t, {}, () => {
+    if (!replies.length) return Response.json({ ok: true })
+    return Response.json({ error: { message: replies.shift() } }, { status: 429, headers: { "retry-after": "45" } })
+  })
+  const request = () => send(responseTurns(2), codexHeaders("original"))
+  for (const message of replies.slice(0, 2)) {
+    const rateLimit = await request()
+    assert.equal(rateLimit.status, 429)
+    assert.equal(rateLimit.headers.get("retry-after"), "45")
+    assert.equal((await rateLimit.json()).error.message, message)
+  }
+  assert.equal(forwarded.length, 2)
+  assert.equal((await request()).status, 200)
+  assert.equal(forwarded.length, 5)
+  assert.equal(forwarded.at(-1).input.length, 1)
+})
+
 test("a history turn limit retries within the same session and can still escalate to host compaction", async (t) => {
   const sessions = []
   const { send, forwarded } = await testTransport(t, {}, (body, headers) => {

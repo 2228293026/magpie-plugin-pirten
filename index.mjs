@@ -127,6 +127,15 @@ function limitKind(text) {
   return null
 }
 
+async function readLimitError(response) {
+  if (response.status !== 400 && response.status !== 429) return null
+  const text = await response.clone().text()
+  const kind = limitKind(text)
+  // 429 也可能是账号额度或速率限制。只有明确的会话累计调用上限才能自动交接。
+  if (!kind || (response.status === 429 && kind !== "session")) return null
+  return { kind, text }
+}
+
 // onLimit: "compact" 时把网关的"轮数已满"交回宿主，伪装成上下文溢出：
 // omp 的 isContextOverflow 命中后会自动压缩会话并重试这一轮。
 // 措辞取 omp 文档里出现过的溢出样本（`context_length_exceeded`、
@@ -1049,8 +1058,8 @@ async function retrySession({ send, request, originalText, headers, sessions, tu
   debugLog(turnGuard, "会话累计调用已满，交接当前任务并重试")
   const next = prepareRequest(originalText, turnGuard, { headers, sessions, newSession })
   const retry = await send(next)
-  if (retry.status !== 400 || !request.session.codex || newSession.fresh) return retry
-  if (limitKind(await retry.clone().text()) !== "session") return retry
+  if (!request.session.codex || newSession.fresh) return retry
+  if ((await readLimitError(retry))?.kind !== "session") return retry
 
   // 带原生历史的交接仍被判为旧会话。把历史整理成一条独立的首问，
   // 由同一 Codex 请求接收新会话的真实上游响应。
@@ -1060,10 +1069,9 @@ async function retrySession({ send, request, originalText, headers, sessions, tu
 }
 
 async function handleTurnLimit(res, context) {
-  const peek = await res.clone().text()
-  const kind = limitKind(peek)
-  if (!kind) return res
-  if (kind === "session") return retrySession(context)
+  const limit = await readLimitError(res)
+  if (!limit) return res
+  if (limit.kind === "session") return retrySession(context)
 
   // 历史轮数超限时保留原有流程，同一段历史最多交给宿主压缩一次。
   const { send, request, turnGuard } = context
@@ -1076,16 +1084,13 @@ async function handleTurnLimit(res, context) {
   }
   const emergency = prepareRequestBody(requestText, turnGuard, true)
 
-  if (turnGuard.onLimit === "compact" && mayEscalate) return escalate(peek)
-  if (emergency === requestText) return mayEscalate ? escalate(peek) : res
+  if (turnGuard.onLimit === "compact" && mayEscalate) return escalate(limit.text)
+  if (emergency === requestText) return mayEscalate ? escalate(limit.text) : res
 
   const retry = await send({ headers: request.headers, text: emergency, session: request.session })
-  if (retry.status === 400) {
-    const retryPeek = await retry.clone().text()
-    const retryKind = limitKind(retryPeek)
-    if (retryKind === "session") return retrySession(context)
-    if (retryKind === "turns" && mayEscalate) return escalate(retryPeek)
-  }
+  const retryLimit = await readLimitError(retry)
+  if (retryLimit?.kind === "session") return retrySession(context)
+  if (retryLimit?.kind === "turns" && mayEscalate) return escalate(retryLimit.text)
   return retry
 }
 
@@ -1292,7 +1297,7 @@ export const PirtenPlugin = async (input, options) => {
               return response
             }
             const res = await send(request)
-            if (res.status !== 400 || !request.session) return res
+            if (res.ok || !request.session) return res
             return handleTurnLimit(res, { send, request, originalText, headers, sessions, turnGuard })
           },
         }
