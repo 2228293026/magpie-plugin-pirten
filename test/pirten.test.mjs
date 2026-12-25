@@ -181,87 +181,184 @@ function codexHeaders(session) {
   return { "session-id": session, "x-codex-turn-metadata": JSON.stringify({ request_kind: "turn", session_id: session }) }
 }
 
-test("two real-shaped 400s end the Codex stream locally and a new thread can claim the summary", async (t) => {
-  const { send, forwarded } = await testTransport(t, {}, (body, headers) =>
-    headers.get("session-id") === "fresh" ? Response.json({ ok: true }) : invalidRequest(sessionLimit))
-  const body = {
-    model: "gpt-6.3-astra", stream: true,
-    input: [
-      { role: "user", content: "duplicate old request" }, magpieSummary("original objective"),
-      { type: "agent_message", content: [{ type: "input_text", text: "review complete" }] },
-      { role: "user", content: "finish verification" },
-    ],
-  }
-  const result = await send(body, codexHeaders("source"))
-  assert.equal(forwarded.length, 2)
-  assert.equal(result.status, 200)
-  const frames = (await result.text()).trim().split("\n\n")
-  const done = JSON.parse(frames.at(-1).split("data: ")[1])
-  assert.equal(done.type, "response.completed")
-  assert.equal(done.response.usage.total_tokens, 0)
-  const note = done.response.output[0].content[0].text
-  assert.match(note, /本轮任务已暂停.*\/new/s)
-  assert.doesNotMatch(note, /original objective|review complete/)
-  const command = note.match(/Pirten 续接 [0-9a-f-]{36}/)[0]
-  // A real Codex /new reaches the plugin as a single message with both parts.
-  const env = { type: "input_text", text: "<environment_context>fresh project</environment_context>" }
-  const input = [{ type: "message", role: "user", content: [env, { type: "input_text", text: command }] }]
-  const resume = { ...body, input, stream: false }
-  const same = await send(resume, codexHeaders("source"))
-  assert.match(await same.text(), /请先输入/)
-  assert.equal(forwarded.length, 2)
-  await send(resume, codexHeaders("fresh"))
-  assert.equal(forwarded.length, 3)
-  assert.deepEqual(forwarded[2].input[0].content, [env])
-  const first = JSON.stringify(forwarded[2].input)
-  assert.match(first, /original objective/)
-  assert.match(first, /review complete/)
-  assert.match(first, /finish verification/)
-  assert.doesNotMatch(first, /duplicate old request|Pirten 续接|magpie1:/)
-  const other = await send(resume, codexHeaders("another"))
-  assert.match(await other.text(), /失效/)
-  assert.equal(forwarded.length, 3)
-
-  input.push({ role: "assistant", content: "new progress" }, { role: "user", content: "test again" })
-  await send(resume, codexHeaders("fresh"))
-  assert.deepEqual(forwarded[3].input, [...forwarded[2].input, ...input.slice(1)])
-  const compact = await send({ ...resume, input: [...input, compactPrompt], client_metadata: compactMetadata }, codexHeaders("fresh"))
+test("Codex hands off after 80 successful requests across local compactions and resets the count", async (t) => {
+  const ids = []
+  const { send, forwarded } = await testTransport(t, {}, (body, headers) => {
+    ids.push(headers.get("session-id"))
+    if (ids.length === 1) return Response.json({ error: { code: "billing_service_error" } }, { status: 503 })
+    return Response.json({ ok: true })
+  })
+  const headers = codexHeaders("original")
+  const body = responseTurns(1)
+  assert.equal((await send(body, headers)).status, 503)
+  for (let i = 0; i < 79; i++) await send(body, headers)
+  const compact = await send({ ...body, input: [...body.input, compactPrompt], client_metadata: compactMetadata }, headers)
   const summary = (await compact.json()).output[0].content[0].text
-  assert.match(summary, /original objective.*new progress/s)
-  assert.doesNotMatch(summary, /Pirten 续接/)
-  const followUp = { role: "user", content: "after compact" }
-  await send({ ...resume, input: [input[0], magpieSummary(summary), followUp] }, codexHeaders("fresh"))
-  assert.equal(forwarded.length, 5)
-  assert.deepEqual(forwarded[4].input[0].content, [env])
-  assert.equal(forwarded[4].input[1].content[0].text, summary)
-  assert.deepEqual(forwarded[4].input.slice(2), [followUp])
+  body.input = [magpieSummary(summary), { role: "user", content: "run verification" }]
+  await send(body, headers)
+  assert.equal(ids.length, 81)
+  assert.ok(ids.every(id => id === "original"))
+  await send(body, headers)
+  const first = ids.at(-1)
+  assert.ok(first && first !== "original")
+  const opening = forwarded.at(-1).input
+  assert.equal(opening.length, 1)
+  assert.match(JSON.stringify(opening), /initial.*answer 1.*run verification/s)
+
+  const extra = [{ role: "assistant", content: "checked" }, { role: "user", content: "continue" }]
+  body.input.push(...extra)
+  for (let i = 0; i < 79; i++) await send(body, headers)
+  assert.ok(ids.slice(81).every(id => id === first))
+  assert.deepEqual(forwarded.at(-1).input, [...opening, ...extra])
+  await send(body, headers)
+  assert.equal(new Set(ids).size, 3)
+  assert.equal(forwarded.at(-1).input.length, 1)
+  assert.match(JSON.stringify(forwarded.at(-1).input), /initial.*checked.*continue/s)
 })
 
-test("manual Codex handoffs are local, isolated, and leave ordinary prompts alone", async (t) => {
-  const { send, forwarded } = await testTransport(t)
-  const issue = async (id) => {
-    const input = [{ role: "user", content: [
-      { type: "input_text", text: "goal " + id }, { type: "input_text", text: "Pirten 交接" },
-    ] }]
-    const result = await send({ input }, codexHeaders(id))
-    const note = (await result.json()).output[0].content[0].text
-    assert.doesNotMatch(note, /两次返回/)
-    return note.match(/Pirten 续接 [0-9a-f-]{36}/)[0]
+test("fresh sessions isolate accounts and Codex subthreads and keep the first turn consistent", async (t) => {
+  const plugin = await PirtenPlugin({}, {})
+  const login = key => plugin.auth.loader(async () => ({ type: "api", key }))
+  const first = await login("account-one")
+  const second = await login("account-two")
+  let attempts = 0
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    if (++attempts <= 2) return invalidRequest(sessionLimit)
+    return Response.json({ headers: Object.fromEntries(init.headers), body: JSON.parse(init.body) })
+  })
+  async function send(client, thread, turn) {
+    const meta = {
+      request_kind: "turn", session_id: "parent", thread_id: thread, turn_id: turn, root_turn_id: turn,
+      window_number: 3, window_id: thread + ":3", context_window_id: "old-window", installation_id: "local",
+    }
+    const metadata = JSON.stringify(meta)
+    const headers = {
+      "x-client-request-id": "parent", "x-magpie-session": "parent", "x-codex-turn-metadata": metadata,
+    }
+    const body = { ...responseTurns(2), client_metadata: { ...meta, "x-codex-turn-metadata": metadata } }
+    const reply = await client.fetch(client.baseURL + "/responses", { headers, body: JSON.stringify(body) })
+    return reply.json()
   }
-  const [one, two] = await Promise.all([issue("first"), issue("second")])
-  assert.notEqual(one, two)
-  assert.equal(forwarded.length, 0)
-  await send({ input: [{ role: "user", content: two }] }, codexHeaders("second-new"))
-  await send({ input: [{ role: "user", content: one }] }, codexHeaders("first-new"))
-  assert.match(JSON.stringify(forwarded[0]), /goal second/)
-  assert.doesNotMatch(JSON.stringify(forwarded[0]), /goal first/)
-  assert.match(JSON.stringify(forwarded[1]), /goal first/)
-  assert.doesNotMatch(JSON.stringify(forwarded[1]), /goal second/)
-  const unknown = await send({ input: [{ role: "user", content: "Pirten 续接 " + crypto.randomUUID() }] }, codexHeaders("another"))
-  assert.match(await unknown.text(), /失效/)
-  await send({ input: [{ role: "user", content: "如何使用 Pirten 交接？" }] }, codexHeaders("other"))
-  await send({ input: [{ role: "user", content: "Pirten 交接" }] }, { "session-id": "plain" })
-  assert.equal(forwarded.length, 4)
+  const { headers, body } = await send(first, "child", "old-turn")
+  const id = headers["session-id"]
+  const meta = JSON.parse(headers["x-codex-turn-metadata"])
+  assert.ok(id && id !== "parent" && id !== "child")
+  assert.equal(headers["x-magpie-session"], id)
+  assert.equal(headers["x-client-request-id"], id)
+  assert.equal(meta.session_id, id)
+  assert.equal(meta.thread_id, id)
+  assert.equal(meta.window_id, id + ":0")
+  assert.equal(meta.installation_id, "local")
+  assert.notEqual(meta.turn_id, "old-turn")
+  assert.equal(meta.root_turn_id, meta.turn_id)
+  assert.deepEqual(body.client_metadata, { ...meta, "x-codex-turn-metadata": JSON.stringify(meta) })
+  const same = await send(first, "child", "old-turn")
+  assert.equal(same.body.client_metadata.turn_id, meta.turn_id)
+  const next = await send(first, "child", "next-turn")
+  assert.equal(next.body.client_metadata.turn_id, "next-turn")
+  assert.equal(next.headers["session-id"], id)
+  const parent = await send(first, "parent", "next-turn")
+  const other = await send(second, "child", "next-turn")
+  assert.equal(parent.body.client_metadata.session_id, "parent")
+  assert.equal(other.body.client_metadata.session_id, "parent")
+  assert.equal(other.body.client_metadata.thread_id, "child")
+  assert.equal(attempts, 7)
+})
+
+test("two cumulative limits start a clean Codex session and forward real SSE in the original thread", async (t) => {
+  const ids = []
+  const upstream = "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"model-answer\"}}\n\n"
+  const { send, forwarded } = await testTransport(t, {}, (body, headers) => {
+    ids.push(headers.get("session-id"))
+    if (ids.length <= 2) return invalidRequest(sessionLimit)
+    return new Response(upstream, { headers: { "content-type": "text/event-stream", "x-upstream": "pirten" } })
+  })
+  const headers = codexHeaders("original")
+  const prompt = { type: "input_text", text: "check the latest image" }
+  const image = { type: "input_image", image_url: "data:image/png;base64,AAAA" }
+  const input = [
+    { role: "developer", content: "current project rules" },
+    { role: "user", content: "already summarized" }, magpieSummary("original objective"),
+    { type: "message", role: "user", id: "old-user", content: [
+      { type: "input_text", text: "<environment_context>project</environment_context>" }, prompt, image,
+    ] },
+    { type: "function_call", name: "read", call_id: "old-call", arguments: "{}" },
+    { type: "function_call_output", call_id: "old-call", output: "read succeeded" },
+    { type: "reasoning", id: "old-reasoning", encrypted_content: "old-encrypted" },
+    { type: "agent_message", content: [{ type: "input_text", text: "review completed" }] },
+    { role: "assistant", content: "【Pirten 百轮守护 · 本地交接提示】\n\nPirten 续接 old-token" },
+  ]
+  const body = {
+    model: "gpt-6.3-astra", input, stream: true, tools: [{ type: "function", name: "read" }],
+    reasoning: { effort: "persistent" }, prompt_cache_key: "original", previous_response_id: "old-response",
+  }
+  const response = await send(body, headers)
+  assert.equal(response.headers.get("x-upstream"), "pirten")
+  assert.equal(await response.text(), upstream)
+  assert.equal(forwarded.length, 3)
+  assert.equal(new Set(ids).size, 3)
+  assert.doesNotMatch(JSON.stringify(forwarded), /old-token/)
+  const fresh = forwarded[2]
+  assert.equal(fresh.input.length, 1)
+  assert.equal(fresh.input[0].role, "user")
+  assert.deepEqual(fresh.input[0].content.slice(-2), [prompt, image])
+  assert.equal(fresh.prompt_cache_key, ids[2])
+  assert.equal(fresh.instructions, "current project rules")
+  assert.deepEqual(fresh.tools, body.tools)
+  assert.deepEqual(fresh.reasoning, body.reasoning)
+  assert.match(JSON.stringify(fresh.input), /original objective.*review completed.*read succeeded/s)
+  assert.doesNotMatch(JSON.stringify(fresh), /old-|already summarized|magpie1:|Pirten 续接|本地交接提示/)
+
+  const extra = [
+    { type: "function_call", name: "read", call_id: "new", arguments: "{}" },
+    { type: "function_call_output", call_id: "new", output: "new result" },
+    { role: "assistant", content: "new progress" }, { role: "user", content: "follow up" },
+  ]
+  input.push(...extra)
+  await send(body, headers)
+  assert.equal(ids[3], ids[2])
+  assert.deepEqual(forwarded[3].input, [...fresh.input, ...extra])
+  const compact = await send({ ...body, stream: false, input: [...input, compactPrompt], client_metadata: compactMetadata }, headers)
+  const summary = (await compact.json()).output[0].content[0].text
+  assert.match(summary, /original objective.*new progress.*new result/s)
+  const followUp = { role: "user", content: "after compact" }
+  await send({ ...body, input: [magpieSummary(summary), followUp] }, headers)
+  assert.equal(forwarded.length, 5)
+  assert.equal(ids[4], ids[2])
+  assert.match(JSON.stringify(forwarded[4].input), /new progress.*after compact/s)
+})
+
+test("a clean restart is bounded and the last provider rejection stays an error", async (t) => {
+  const { send, forwarded } = await testTransport(t, {}, () => invalidRequest(sessionLimit))
+  const result = await send({ ...responseTurns(2), stream: true }, codexHeaders("session"))
+  assert.equal(result.status, 400)
+  assert.equal((await result.json()).error.message, sessionLimit)
+  assert.equal(forwarded.length, 3)
+})
+
+test("late tool results after a fresh opening join their old calls without replaying reasoning", async (t) => {
+  let attempts = 0
+  const { send, forwarded } = await testTransport(t, {}, () =>
+    ++attempts <= 2 ? invalidRequest(sessionLimit) : Response.json({ ok: true }))
+  const input = [
+    { role: "user", content: "run checks" },
+    { type: "reasoning", encrypted_content: "obsolete" },
+    { type: "function_call", name: "check", call_id: "old-check", arguments: "{}" },
+    { type: "function_call", name: "build", call_id: "old-build", arguments: "{}" },
+    { type: "function_call_output", call_id: "old-build", output: "built" },
+  ]
+  const headers = codexHeaders("original")
+  await send({ input }, headers)
+  const current = [
+    { type: "custom_tool_call", name: "edit", call_id: "new", input: "change" },
+    { type: "custom_tool_call_output", call_id: "new", output: "edited" },
+  ]
+  input.push(...current, { type: "function_call_output", call_id: "old-check", output: "checks passed" })
+  await send({ input }, headers)
+  const fresh = forwarded.at(-1).input
+  assert.match(JSON.stringify(fresh[0]), /checks passed.*built.*run checks/s)
+  assert.doesNotMatch(JSON.stringify(fresh), /old-check|old-build|obsolete/)
+  assert.deepEqual(fresh.slice(1), current)
 })
 
 test("an unrelated rejection after handoff keeps the upstream error even on Codex", async (t) => {
@@ -273,43 +370,23 @@ test("an unrelated rejection after handoff keeps the upstream error even on Code
   assert.equal(count, 2)
 })
 
-test("a temporary upstream failure leaves the resume command available for retry", async (t) => {
-  let attempts = 0
-  const { send, forwarded } = await testTransport(t, {}, () => {
-    attempts++
-    if (attempts === 1) return Response.json({ error: { code: "billing_service_error" } }, { status: 503 })
-    if (attempts === 2) throw new Error("disconnected")
-    return Response.json({ ok: true })
+test("concurrent requests share the fresh session after two limits, including after a temporary failure", async (t) => {
+  const sessions = []
+  const { send, forwarded } = await testTransport(t, {}, (body, headers) => {
+    const id = headers.get("session-id")
+    sessions.push(id)
+    if (body.input.length > 1) return invalidRequest(sessionLimit)
+    if (sessions.length === 5) return Response.json({ error: { code: "billing_service_error" } }, { status: 503 })
+    return Response.json({ id })
   })
-  const body = { input: [{ role: "user", content: "the work" }, { role: "user", content: "Pirten 交接" }] }
-  const note = (await (await send(body, codexHeaders("source"))).json()).output[0].content[0].text
-  const command = note.match(/Pirten 续接 [0-9a-f-]{36}/)[0]
-  const resume = { input: [{ role: "user", content: command }] }
-  assert.equal((await send(resume, codexHeaders("unavailable"))).status, 503)
-  await assert.rejects(send(resume, codexHeaders("interrupted")), /disconnected/)
-  assert.equal((await send(resume, codexHeaders("working"))).status, 200)
-  assert.equal(attempts, 3)
-  for (const request of forwarded) {
-    assert.match(JSON.stringify(request.input), /the work/)
-    assert.doesNotMatch(JSON.stringify(request.input), /Pirten 续接/)
-  }
-})
-
-test("concurrent attempts cannot claim one summary from different Codex sessions", async (t) => {
-  let finish
-  const upstream = new Promise(resolve => { finish = resolve })
-  const { send, forwarded } = await testTransport(t, {}, () => upstream)
-  const input = [{ role: "user", content: "goal" }, { role: "user", content: "Pirten 交接" }]
-  const result = await send({ input }, codexHeaders("source"))
-  const note = (await result.json()).output[0].content[0].text
-  const command = note.match(/Pirten 续接 [0-9a-f-]{36}/)[0]
-  const resume = { input: [{ role: "user", content: command }] }
-  const pending = send(resume, codexHeaders("first"))
-  const other = send(resume, codexHeaders("second"))
-  assert.equal(forwarded.length, 1)
-  finish(Response.json({ ok: true }))
-  assert.match(await (await other).text(), /失效/)
-  assert.equal((await pending).status, 200)
+  const request = () => send(responseTurns(2), codexHeaders("session"))
+  const pair = await Promise.all([request(), request()])
+  assert.deepEqual(pair.map(res => res.status).sort(), [200, 503])
+  assert.equal(forwarded.length, 6)
+  assert.equal(sessions[4], sessions[5])
+  assert.notEqual(sessions[4], sessions[2])
+  assert.equal((await (await request()).json()).id, sessions[4])
+  assert.equal(forwarded.length, 7)
 })
 
 test("a merged Codex environment, summary and task get separate boundaries on handoff", async (t) => {
@@ -493,6 +570,19 @@ test("a history turn limit retries within the same session and can still escalat
   assert.equal((await result.json()).error.code, "context_length_exceeded")
 })
 
+test("a cumulative rejection during emergency folding recovers from the original Codex history", async (t) => {
+  const replies = ["当前会话模型已回复 100 轮", sessionLimit, sessionLimit]
+  const { send, forwarded } = await testTransport(t, {}, () =>
+    replies.length ? invalidRequest(replies.shift()) : Response.json({ ok: true }))
+  const result = await send(responseTurns(20), { "x-magpie-session": "old", "user-agent": "codex_cli_rs/1.0" })
+  assert.equal(result.status, 200)
+  assert.equal(forwarded.length, 4)
+  const opening = forwarded.at(-1).input
+  assert.equal(opening.length, 1)
+  assert.match(JSON.stringify(opening), /initial.*answer 1.*answer 20.*next 20/s)
+  assert.doesNotMatch(JSON.stringify(opening), /turn-guard-emergency/)
+})
+
 test("a cache-key-only conversation keeps its successor as the fold epoch changes", async (t) => {
   const { send, forwarded } = await testTransport(t, {}, (body, headers) => {
     if (!headers.has("session-id")) return invalidRequest(sessionLimit)
@@ -537,6 +627,25 @@ test("Codex compaction streams a local summary before folding and replays Magpie
   assert.equal(forwarded[0].input[0].role, "user")
   assert.equal(forwarded[0].input[0].content[0].text, summary)
   assert.deepEqual(forwarded[0].input[1], followUp)
+})
+
+test("native Codex v2 receives one compaction item and can replay it without calling Pirten to compact", async (t) => {
+  const { send, forwarded } = await testTransport(t)
+  const body = responseTurns(1)
+  body.input.push({ type: "compaction_trigger" })
+  const reply = await send({ ...body, client_metadata: compactMetadata, stream: true })
+  const events = (await reply.text()).trim().split("\n\n").map(frame => JSON.parse(frame.split("data: ")[1]))
+  assert.deepEqual(events.map(event => event.type), [
+    "response.created", "response.output_item.added", "response.output_item.done", "response.completed",
+  ])
+  const item = events[2].item
+  assert.equal(item.type, "compaction")
+  assert.match(item.encrypted_content, /^magpie1:/)
+  assert.deepEqual(events.at(-1).response.output, [item])
+  assert.equal(forwarded.length, 0)
+  await send({ model: body.model, input: [item, { role: "user", content: "continue" }] })
+  assert.equal(forwarded.length, 1)
+  assert.match(forwarded[0].input[0].content[0].text, /initial.*answer 1/s)
 })
 
 test("a second compaction keeps the previous summary and new tool results without duplicating the replayed turns", async (t) => {

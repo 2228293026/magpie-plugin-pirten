@@ -19,19 +19,15 @@ Enter your API key only in Magpie's interactive login prompt. Do not put it in s
 
 Once a request exceeds 85 model turns, the plugin folds the oldest 55 turns into a checkpoint. It keeps at least 30 recent turns verbatim and reuses that checkpoint until the next threshold. If the gateway still returns a turn-limit error, it tries an emergency fold and one retry. The setting page exposes threshold, mode, and logging options. Set `turnGuard.maxTurns` to a value from 20 to 98.
 
-Pirten counts API calls across the lifetime of a session, including calls made before a local compaction. When Pirten reports the 100-call limit, Turn Guard requests a new upstream session and retries once. It starts with a bounded summary of completed work, the current user request and any active tool calls and results. With lossless mode selected, the handoff uses an archive instead. `emergencyKeepTurns` controls the separate history turn-limit retry.
+The `emergencyKeepTurns` setting controls how many recent turns the emergency fold keeps. Pirten also counts API calls over the lifetime of a session. Compaction reduces replayed history while the call count carries on.
 
-Codex may replay dozens of older user messages alongside its last summary. Turn Guard uses that summary once and adds subsequent work. It keeps the upstream session ID, window and handoff boundary in memory so that later requests append to the same handoff. A new compaction or an edit to the earlier history causes the plugin to rebuild the handoff.
+## Automatic handoff in the same Codex window
 
-## Continuing in a new Codex session
+After 80 successful upstream requests in a Codex thread, Turn Guard sends the next request to a new Pirten session. The original Codex window receives the model's response and can continue using tools. The plugin tracks each thread separately for each signed-in account. Local compaction requests do not consume upstream calls. [Pirten's handoff guide](https://free.pirten.com/handoff)
 
-If Pirten returns the cumulative call limit again on the retry, the plugin ends the stream with a local handoff notice. The task is paused. Other upstream errors pass through to the client.
+If Pirten reports the 100-call limit first, for example after a plugin restart, Turn Guard immediately retries with a new session and the current task, progress and active tool calls. If that retry hits the same limit, Codex gets one more attempt using a single opening message. It combines the latest summary, recent progress and tool results, the workspace context and the latest user request with its attachments. Subsequent requests append new messages and tool results to that opening. A further failure or an unrelated error goes back to the client.
 
-1. In the affected session, send `Pirten 交接` as a message by itself. This creates a local summary. Skip this step if you already received the handoff notice.
-2. Copy the entire `Pirten 续接 …` line, then run `/new` in the same project with the Pirten plugin selected.
-3. Paste that line as the first message. The plugin supplies the saved summary and asks the model to resume the work.
-
-Each command is specific to one handoff. Use it within one hour on the same running plugin and account. The plugin holds up to 64 summaries in memory. A successful claim binds the summary to that new session for history replay. If the plugin reloads or the command expires, send `Pirten 交接` again in the original session. The manual handoff uses the same bounded text summary as Codex compaction. [Pirten's handoff guide](https://free.pirten.com/handoff)
+The default proactive handoff uses the same bounded text summary. Lossless mode uses an archive for proactive handoffs and the first retry. The final retry always uses a summary. The plugin keeps counters, session IDs and the history boundary in memory. When Codex compacts or edits earlier history, the plugin rebuilds the opening from that history.
 
 ## Codex compaction
 

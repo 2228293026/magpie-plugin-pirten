@@ -12,10 +12,11 @@ function requestKind(metadata) {
 export function isCompactionRequest(body, headers) {
   if (!Array.isArray(body?.input)) return false
   const prompt = body.input.at(-1)
-  if (prompt?.role !== "user") return false
-
   const kind = requestKind(body.client_metadata?.["x-codex-turn-metadata"]) ??
     requestKind(headers.get("x-codex-turn-metadata"))
+  // Codex v2 原始请求的末项是专用触发器，Magpie 转换后才是普通 user 提示。
+  if (prompt?.type === "compaction_trigger") return !kind || kind === "compaction"
+  if (prompt?.role !== "user") return false
   if (kind) return kind === "compaction"
 
   // 元数据缺失时只认无工具、末条消息为标准交接提示的请求。
@@ -44,12 +45,14 @@ export function expandMagpieSummary(item) {
   }
 }
 
-// 本地压缩和需要用户开启新会话的提示都要发出完整的 Responses 事件，
-// 否则 Magpie 打开事件流后再返回 400 会让 Codex 连续重连。
-export function localResponse({ model, stream }, text) {
+// 仅供 Codex 压缩请求使用。普通对话直接返回上游响应。
+export function compactionResponse({ model, stream, input }, text) {
   const id = crypto.randomUUID().replaceAll("-", "")
+  const native = input?.at(-1)?.type === "compaction_trigger"
   const part = { type: "output_text", text, annotations: [] }
-  const item = { type: "message", id: "msg_" + id, role: "assistant", status: "completed", content: [part] }
+  const item = native
+    ? { type: "compaction", id: "cmp_" + id, encrypted_content: "magpie1:" + Buffer.from(text).toString("base64url") }
+    : { type: "message", id: "msg_" + id, role: "assistant", status: "completed", content: [part] }
   const response = {
     id: "resp_" + id,
     object: "response",
@@ -62,13 +65,16 @@ export function localResponse({ model, stream }, text) {
   if (!stream) return Response.json(response)
 
   const position = { item_id: item.id, output_index: 0, content_index: 0 }
-  const events = [
-    { type: "response.created", response: { ...response, status: "in_progress", output: [], usage: null } },
-    { type: "response.output_item.added", output_index: 0, item: { ...item, status: "in_progress", content: [] } },
+  const textEvents = native ? [] : [
     { type: "response.content_part.added", ...position, part: { ...part, text: "" } },
     { type: "response.output_text.delta", ...position, delta: text },
     { type: "response.output_text.done", ...position, text },
     { type: "response.content_part.done", ...position, part },
+  ]
+  const events = [
+    { type: "response.created", response: { ...response, status: "in_progress", output: [], usage: null } },
+    { type: "response.output_item.added", output_index: 0, item: native ? item : { ...item, status: "in_progress", content: [] } },
+    ...textEvents,
     { type: "response.output_item.done", output_index: 0, item },
     { type: "response.completed", response },
   ]
@@ -77,5 +83,3 @@ export function localResponse({ model, stream }, text) {
   ).join("")
   return new Response(sse, { headers: { "content-type": "text/event-stream" } })
 }
-
-export { localResponse as compactionResponse }
