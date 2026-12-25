@@ -7,7 +7,6 @@
   "files": [
     "index.mjs",
     "compaction.mjs",
-    "session.mjs",
     "opencode-config.mjs",
     "README.md",
     "LICENSE",
@@ -58,14 +57,14 @@
       "modelLimits": {},
       "turnGuard": {
         "enabled": true,
-        "onLimit": "fold",
+        "onLimit": "preserve",
         "digest": "summary",
         "mode": "checkpoint",
         "maxTurns": 85,
         "keepRecentTurns": 30,
         "emergencyKeepTurns": 12,
         "maxDigestChars": 18000,
-        "rotateCacheKey": true,
+        "rotateCacheKey": false,
         "log": false
       }
     }

@@ -1,6 +1,6 @@
 # Pirten provider for Magpie
 
-This plugin adapts <https://free.pirten.com/v1> as a Magpie/OpenAI Responses provider. It folds older turns in outgoing requests and handles Codex compaction locally.
+This plugin adapts <https://free.pirten.com/v1> as a Magpie/OpenAI Responses provider. It handles Codex compaction locally and offers optional history folding.
 
 ## Install and sign in
 
@@ -17,17 +17,14 @@ Enter your API key only in Magpie's interactive login prompt. Do not put it in s
 
 ## Turn guard
 
-Once a request exceeds 85 model turns, the plugin folds the oldest 55 turns into a checkpoint. It keeps at least 30 recent turns verbatim and reuses that checkpoint until the next threshold. If the gateway still returns a turn-limit error, it tries an emergency fold and one retry. The setting page exposes threshold, mode, and logging options. Set `turnGuard.maxTurns` to a value from 20 to 98.
+The default `turnGuard.onLimit` setting is `preserve`. Ordinary requests keep the user and assistant messages, tool calls, tool results and session identifiers supplied by the client. The client controls when to start a new session. The plugin returns Pirten's cumulative call limit directly to the client.
 
-The `emergencyKeepTurns` setting controls how many recent turns the emergency fold keeps. Pirten also counts API calls over the lifetime of a session. Compaction reduces replayed history while the call count carries on.
+When Pirten explicitly suspends an account for a low pass rate, the plugin returns the original HTTP 403. For two minutes it answers further conversation requests on the same login with that error locally. The next user request after the cooldown goes upstream. Only Pirten can lift an account suspension.
 
-## Automatic handoff in the same Codex window
+Existing explicit history settings still apply. To keep the original messages on an older installation, select **保留原始轮次** on the settings page. Pirten evaluates conversation length and actual tool use. Folding and compaction can replace older structured calls and results with text, which may affect grading.
 
-After 80 successful upstream requests in a Codex thread, Turn Guard sends the next request to a new Pirten session. The original Codex window receives the model's response and can continue using tools. The plugin tracks each thread separately for each signed-in account. Local compaction requests do not consume upstream calls. [Pirten's handoff guide](https://free.pirten.com/handoff)
-
-If Pirten reports the 100-call limit first, for example after a plugin restart, Turn Guard immediately retries with a new session and the current task, progress and active tool calls. If that retry hits the same limit, Codex gets one more attempt using a single opening message. It combines the latest summary, recent progress and tool results, the workspace context and the latest user request with its attachments. Subsequent requests append new messages and tool results to that opening. A further failure or an unrelated error goes back to the client.
-
-The default proactive handoff uses the same bounded text summary. Lossless mode uses an archive for proactive handoffs and the first retry. The final retry always uses a summary. The plugin keeps counters, session IDs and the history boundary in memory. When Codex compacts or edits earlier history, the plugin rebuilds the opening from that history.
+- `fold` folds older history after `maxTurns` model turns. The default threshold is 85 and the default checkpoint retains at least 30 recent turns. A history-length rejection can trigger one emergency fold and retry.
+- `compact` asks the host to compact when the gateway rejects the number of turns in the replayed history.
 
 ## Codex compaction
 
@@ -41,10 +38,12 @@ The summary extracts user requests, progress, paths, and recent tool results fro
 
 - Base URL: `https://free.pirten.com/v1`
 - Models are discovered from `GET /models`. The account checked during adaptation returned `gpt-6.3-astra`.
-- Requests use OpenAI Responses and `store: false`, replaying the folded history.
+- Requests use OpenAI Responses and `store: false`, replaying the history supplied by the client.
 - The adapter does not make panel-login or check-in requests.
 
 ## Local tests
+
+Use the offline test suite for integration checks. It uses synthetic histories and mocked responses. Live test conversations on a regular Pirten account can count towards the account's pass rate.
 
 ```sh
 npm test

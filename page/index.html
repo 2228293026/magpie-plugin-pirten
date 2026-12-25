@@ -14,8 +14,7 @@
       <div class="hero-text">
         <h1>Pirten 百轮守护 <span id="status-pill" class="pill">已启用</span></h1>
         <p class="subtitle">
-          Pirten 每个会话累计最多调用 100 次。插件记录到 80 次成功调用后，下次请求会自动开启新的上游会话。
-          已经触顶时，插件会带上任务进度重试，模型回复直接回到原 Codex 窗口。
+          Codex 压缩请求由插件在本地处理。Pirten 的 100 次累计调用上限仍按原会话计算，触顶时直接返回服务端提示。
         </p>
       </div>
       <label class="switch">
@@ -25,31 +24,39 @@
     </header>
 
     <section class="card">
-      <h2>历史轮数超限时怎么办</h2>
+      <h2>对话历史</h2>
       <fieldset>
-        <legend class="visually-hidden">超限处理方式</legend>
+        <legend class="visually-hidden">对话历史处理方式</legend>
         <label class="choice">
-          <input type="radio" name="onLimit" value="fold" checked>
+          <input type="radio" name="onLimit" value="preserve" checked>
+          <span>
+            <b>保留原始轮次（默认）</b>
+            普通请求保留客户端提供的用户消息、助手回复、工具调用和返回结果。超限时直接返回错误。
+          </span>
+        </label>
+        <label class="choice">
+          <input type="radio" name="onLimit" value="fold">
           <span>
             <b>插件自己折叠</b>
-            把早期轮次折叠后重发，对宿主无感；折叠也救不回来时再交给宿主压缩。
+            超过设定轮数后，把较早的对话和工具记录转成文本。历史轮数超限时会再折叠并重试一次。
           </span>
         </label>
         <label class="choice">
           <input type="radio" name="onLimit" value="compact">
           <span>
             <b>交给宿主压缩</b>
-            不折叠，请求原样发出；网关判超限时把错误伪装成「上下文太长」，让宿主压缩会话后重试。
+            网关提示历史轮数超限时，请求宿主压缩会话。
           </span>
         </label>
       </fieldset>
+      <p class="hint">折叠或压缩会把较早的工具记录转成文本，可能影响 Pirten 判卷。</p>
       <p class="hint" id="compact-hint" hidden>
         走这条路要宿主侧把 <code>compaction.methodOrder</code> 设成 <code>soft</code> 优先：
         默认顺序里的 <code>shake</code> 不减少轮数，压缩完重试还会撞上限。
       </p>
     </section>
 
-    <section class="card">
+    <section class="card" data-fold-options hidden>
       <h2>折叠段写成什么</h2>
       <fieldset>
         <legend class="visually-hidden">折叠段内容</legend>
@@ -71,19 +78,19 @@
     </section>
 
     <section class="card">
-      <h2>阈值</h2>
+      <h2>压缩设置</h2>
       <div class="grid">
-        <div class="field">
+        <div class="field" data-fold-options hidden>
           <label for="max-turns">触发轮数（20–98）</label>
           <input type="number" id="max-turns" min="20" max="98" step="1" value="85">
-          <p class="hint">按请求中的模型回复轮数计算，默认超过 85 轮开始折叠。Codex 本地压缩后，累计调用次数继续计算。</p>
+          <p class="hint">仅在选择「插件自己折叠」时生效。按请求中的模型回复轮数计算。</p>
         </div>
-        <div class="field">
+        <div class="field" data-fold-options hidden>
           <label for="keep-recent">保留最近轮数</label>
           <input type="number" id="keep-recent" min="4" step="1" value="30">
           <p class="hint" id="keep-hint">折叠后原样保留的完整轮数。</p>
         </div>
-        <div class="field">
+        <div class="field" data-fold-options hidden>
           <label for="emergency-keep">紧急折叠保留轮数（2–60）</label>
           <input type="number" id="emergency-keep" min="2" max="60" step="1" value="12">
           <p class="hint">网关提示历史轮数超限时，紧急折叠原样保留的最近轮数。</p>
@@ -91,11 +98,11 @@
         <div class="field">
           <label for="max-digest">摘要长度上限（2000–60000）</label>
           <input type="number" id="max-digest" min="2000" max="60000" step="500" value="18000">
-          <p class="hint">适用于轮次摘要、Codex 本地压缩和会话交接。选择无损归档时，Codex 压缩和连续两次触顶后的交接仍使用有损摘要。</p>
+          <p class="hint">适用于轮次摘要和 Codex 本地压缩。Codex 压缩会生成有损摘要。</p>
         </div>
       </div>
 
-      <fieldset>
+      <fieldset data-fold-options hidden>
         <legend>保留策略</legend>
         <label class="choice">
           <input type="radio" name="mode" value="checkpoint" checked>
@@ -107,14 +114,14 @@
         <label class="choice">
           <input type="radio" name="mode" value="handoff">
           <span>
-            <b>轻量交接</b>
-            默认只保留最近 12 轮，摘要标记为会话交接单。
+            <b>轻量折叠</b>
+            默认保留最近 12 轮，优先缩短回放历史。
           </span>
         </label>
       </fieldset>
 
       <div class="checks">
-        <label><input type="checkbox" id="rotate-cache-key" checked> 折叠后轮换 <code>prompt_cache_key</code></label>
+        <label data-fold-options hidden><input type="checkbox" id="rotate-cache-key"> 折叠后轮换 <code>prompt_cache_key</code></label>
         <label><input type="checkbox" id="log"> 每个请求打一行日志（排查用）</label>
       </div>
     </section>

@@ -7,14 +7,14 @@
 
 const DEFAULTS = {
   enabled: true,
-  onLimit: "fold",
+  onLimit: "preserve",
   digest: "summary",
   mode: "checkpoint",
   maxTurns: 85,
   keepRecentTurns: 30,
   emergencyKeepTurns: 12,
   maxDigestChars: 18000,
-  rotateCacheKey: true,
+  rotateCacheKey: false,
   log: false,
 }
 
@@ -35,14 +35,14 @@ function normalizeTurnGuard(values) {
   const maxTurns = clampInt(src.maxTurns, DEFAULTS.maxTurns, 20, 98)
   return {
     enabled: src.enabled !== false,
-    onLimit: oneOf(src.onLimit, ["fold", "compact"], DEFAULTS.onLimit),
+    onLimit: oneOf(src.onLimit, ["preserve", "fold", "compact"], DEFAULTS.onLimit),
     digest: oneOf(src.digest, ["summary", "lossless"], DEFAULTS.digest),
     mode,
     maxTurns,
     keepRecentTurns: clampInt(src.keepRecentTurns, mode === "handoff" ? 12 : 30, 4, Math.max(4, maxTurns - 5)),
     emergencyKeepTurns: clampInt(src.emergencyKeepTurns, DEFAULTS.emergencyKeepTurns, 2, 60),
     maxDigestChars: clampInt(src.maxDigestChars, DEFAULTS.maxDigestChars, 2000, 60000),
-    rotateCacheKey: src.rotateCacheKey !== false,
+    rotateCacheKey: src.rotateCacheKey === true,
     log: src.log === true,
   }
 }
@@ -103,6 +103,9 @@ function syncUI() {
 
   const onLimit = document.querySelector('input[name="onLimit"]:checked')?.value
   document.getElementById("compact-hint").hidden = onLimit !== "compact"
+  for (const control of document.querySelectorAll("[data-fold-options]")) {
+    control.hidden = onLimit !== "fold"
+  }
 
   const maxTurns = clampInt(document.getElementById("max-turns").value, DEFAULTS.maxTurns, 20, 98)
   const keepMax = Math.max(4, maxTurns - 5)

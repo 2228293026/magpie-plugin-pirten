@@ -1,15 +1,13 @@
 // magpie / OpenCode provider plugin: Pirten (free.pirten.com)
 //
-// Pirten 是 OpenAI Responses 兼容接口。全量回放的历史轮数和上游会话
-// 累计调用次数分别处理，Codex 的上下文压缩在本地完成。
+// 默认在原会话中回放消息和工具记录，仅在 Codex 请求压缩时生成本地摘要。
 
-import { createHash } from "node:crypto"
 import { BASE_URL, DEFAULT_USER_AGENT, fetchModelRows, modelCatalog } from "./opencode-config.mjs"
 import { compactionResponse, expandMagpieSummary, isCompactionRequest } from "./compaction.mjs"
-import { applySession, nextSession, sessionForRequest } from "./session.mjs"
 
 // Pirten provider plugin.
 const PROVIDER = "pirten"
+const SUSPENSION_COOLDOWN_MS = 2 * 60 * 1000
 
 // Pirten 不要求特殊客户端白名单；透传真实 User-Agent 即可。
 const DEFAULT_UA = DEFAULT_USER_AGENT
@@ -87,22 +85,22 @@ function normalizeResponsesBody(text) {
 
 // ── 轮次上限 ────────────────────────────────────────────────────────────────
 //
-// 历史轮数可从请求体中的连续模型输出块计算。累计调用次数由 Pirten 在
-// 服务端按会话统计，压缩过的会话也可能达到上限，届时需要交接到新会话。
+// 历史轮数可从请求体中的连续模型输出块计算。累计调用上限由 Pirten
+// 按会话统计，达到上限时将原错误交回宿主。
 //
 // 折叠按固定步长分段（epoch）：同一段内后续请求的折叠前缀完全一致，
 // 上游 Prompt Cache 仍能命中。
 
 const TURN_GUARD_DEFAULTS = {
   enabled: true,
-  onLimit: "fold", // "fold" | "compact"
+  onLimit: "preserve", // "preserve" | "fold" | "compact"
   digest: "summary", // "summary" | "lossless"
   mode: "checkpoint", // "checkpoint" | "handoff"
   maxTurns: 85,
   keepRecentTurns: 30, // handoff 模式下默认 12（见 resolveTurnGuard）
   emergencyKeepTurns: 12,
   maxDigestChars: 18000,
-  rotateCacheKey: true,
+  rotateCacheKey: false,
   log: false,
 }
 
@@ -112,28 +110,23 @@ const TURN_GUARD_DEFAULTS = {
 const TURN_LIMIT_RE = /已回复\s*\d+\s*轮|\d+\s*轮.{0,8}(上限|限制)|轮.{0,6}(上限|限制)|turn[\s_-]?limit|too many turns/i
 const SESSION_LIMIT_RE = /(?:本|当前|单个?)会话(?:的)?累计调用(?:次数)?已(?:达到?|超过)\d+次(?:调用)?上限/
 
-function limitKind(text) {
-  let message = text
+function errorMessage(text) {
   try {
     const payload = JSON.parse(text)
-    const decoded = payload?.error?.message ?? payload?.message
-    if (typeof decoded === "string") message = decoded
+    const message = payload?.error?.message ?? payload?.message
+    if (typeof message === "string") return message
   } catch {
     // 上游也可能直接返回文本。
   }
-  if (SESSION_LIMIT_RE.test(message.replace(/\s/g, ""))) return "session"
-  // 部分旧版网关仅在 error.code 中给出 turn_limit。
-  if (TURN_LIMIT_RE.test(text) || TURN_LIMIT_RE.test(message)) return "turns"
-  return null
+  return text
 }
 
-async function readLimitError(response) {
-  if (response.status !== 400 && response.status !== 429) return null
+async function readTurnLimit(response) {
+  if (response.status !== 400) return null
   const text = await response.clone().text()
-  const kind = limitKind(text)
-  // 429 也可能是账号额度或速率限制。只有明确的会话累计调用上限才能自动交接。
-  if (!kind || (response.status === 429 && kind !== "session")) return null
-  return { kind, text }
+  const message = errorMessage(text)
+  if (SESSION_LIMIT_RE.test(message.replace(/\s/g, ""))) return null
+  return TURN_LIMIT_RE.test(message) || TURN_LIMIT_RE.test(text) ? text : null
 }
 
 // onLimit: "compact" 时把网关的"轮数已满"交回宿主，伪装成上下文溢出：
@@ -201,9 +194,8 @@ function resolveTurnGuard(option) {
   const rawKeep = mode === "handoff" ? (src.handoffKeepTurns ?? src.keepRecentTurns) : src.keepRecentTurns
   return {
     enabled: src.enabled !== false,
-    // "fold"：插件自己折叠请求体（默认）；"compact"：不折叠，网关判超限时把错误
-    // 伪装成上下文溢出交回宿主，由宿主执行真正的会话压缩后重试。
-    onLimit: src.onLimit === "compact" ? "compact" : "fold",
+    // 仅在显式选择历史折叠或宿主压缩时处理历史轮数超限。
+    onLimit: ["fold", "compact"].includes(src.onLimit) ? src.onLimit : TURN_GUARD_DEFAULTS.onLimit,
     // "summary"：折叠段写成启发式摘要（省 token，有损）；"lossless"：原文 JSON 打包成一条
     // user 消息（不丢信息，不省 token）。
     digest: src.digest === "lossless" ? "lossless" : "summary",
@@ -212,7 +204,7 @@ function resolveTurnGuard(option) {
     keepRecentTurns: clampInt(rawKeep, mode === "handoff" ? 12 : 30, 4, Math.max(4, maxTurns - 5)),
     emergencyKeepTurns: clampInt(src.emergencyKeepTurns, TURN_GUARD_DEFAULTS.emergencyKeepTurns, 2, 60),
     maxDigestChars: clampInt(src.maxDigestChars, TURN_GUARD_DEFAULTS.maxDigestChars, 2000, 60000),
-    rotateCacheKey: src.rotateCacheKey !== false,
+    rotateCacheKey: src.rotateCacheKey === true,
     log: src.log === true,
   }
 }
@@ -501,12 +493,10 @@ function latestSummary(history) {
   return { previous: "", start: 0 }
 }
 
-function buildCompactionSummary(history, maxChars, chat = false) {
+function buildCompactionSummary(history, maxChars) {
   const { previous, start } = latestSummary(history)
-  const items = expandArchives(history.slice(start), chat ? unpackChatArchive : unpackResponsesArchive)
-  const { userTexts, assistantTexts, files, toolLogs } = chat
-    ? collectChatContext(items)
-    : collectResponsesContext(items.map(expandMagpieSummary))
+  const items = expandArchives(history.slice(start), unpackResponsesArchive)
+  const { userTexts, assistantTexts, files, toolLogs } = collectResponsesContext(items.map(expandMagpieSummary))
   const sections = []
   if (previous) sections.push({ heading: "\n\n", text: previous })
   for (const [name, lines] of [
@@ -681,130 +671,6 @@ function buildChatArchiveMessage(foldedMsgs) {
   return { role: "user", content: `${ARCHIVE_HEADER}\n\n${JSON.stringify(foldedMsgs)}` }
 }
 
-// 并行工具的结果可能在交接后的请求才到达。若有跨界的结果，连同发起调用的整组输出一起保留。
-function includePendingCalls(items, start, cut, isModel) {
-  const outputs = new Map()
-  for (const [i, item] of items.entries()) {
-    if (isResponsesOutputItem(item) && item.call_id) outputs.set(item.call_id, i)
-    if (isChatOutputMessage(item) && item.tool_call_id) outputs.set(item.tool_call_id, i)
-  }
-  for (let i = cut - 1; i >= start; i--) {
-    const item = items[i]
-    const responseCall = isResponsesCallItem(item) && outputs.get(item.call_id) >= cut
-    const chatCall = Array.isArray(item?.tool_calls) && item.tool_calls.some((call) => outputs.get(call?.id) >= cut)
-    if (!responseCall && !chatCall) continue
-    cut = i
-    while (cut > start && isModel(items[cut - 1])) cut--
-  }
-  return cut
-}
-
-// 累计调用已满时交接任务。与按回复轮数折叠不同，第一条模型回复之前
-// 也可能有几十条已压缩的用户消息，甚至一条模型回复也没有。
-function handoffBoundary(items, handoff, chat) {
-  const { start } = latestSummary(items)
-  const fingerprint = (end) => createHash("sha256").update(JSON.stringify(items.slice(0, end))).digest("hex")
-  const saved = handoff.boundary
-  const isModel = chat ? isChatModelMessage : isResponsesModelItem
-  // 宿主会在每次请求中重发整段历史。追加时沿用交接点，压缩或改写后重新定位。
-  const appended = saved && saved.cut >= start && saved.cut <= items.length && saved.hash === fingerprint(saved.cut)
-  let user, cut
-  if (appended) {
-    user = saved.user
-    cut = saved.cut
-  } else {
-    user = items.findLastIndex((item, i) => i >= start && item?.role === "user" && !isEnvironment(item))
-    if (handoff.fresh) {
-      // 新会话首问覆盖截至当前请求的全部历史，随后只追加新产生的内容。
-      cut = items.length
-    } else {
-      const { turns } = segmentTurns(items, isModel, chat ? isChatOutputMessage : isResponsesOutputItem)
-      cut = Math.max(start, user, turns.at(-1)?.modelStart ?? 0)
-    }
-  }
-  if (!handoff.fresh) cut = includePendingCalls(items, start, cut, isModel)
-  if (appended && cut === saved.cut) return saved
-  handoff.boundary = { cut, user, hash: fingerprint(cut) }
-  return handoff.boundary
-}
-
-function isEnvironment(item) {
-  if (item?.role !== "user") return false
-  const text = itemText(item).trim()
-  return text.startsWith("<environment_context>") && text.endsWith("</environment_context>")
-}
-
-// 用当前任务启动独立的 Responses 会话。历史模型输出、协作消息、工具调用
-// 和结果只作为交接记录，最新用户指令和附件保留原文。首问没有旧的 item ID。
-function freshSessionInput(history, user, opts) {
-  const task = history[user]
-  const environment = history.findLast(isEnvironment)
-  const past = history.filter(item => item !== task && !isEnvironment(item))
-  const opening = ["请继续当前任务，以最新用户要求为准。以下历史记录仅供核对进度，已执行的操作请先核对结果，避免重复执行。"]
-  if (past.length) opening.push(buildCompactionSummary(past, opts.maxDigestChars))
-  if (environment) opening.push(itemText(environment))
-  if (task) opening.push("## 最新用户要求")
-  const content = [{ type: "input_text", text: opening.join("\n\n") }]
-  if (Array.isArray(task?.content)) content.push(...task.content)
-  else if (typeof task?.content === "string") content.push({ type: "input_text", text: task.content })
-  return { type: "message", role: "user", content }
-}
-
-// 先分出交接前缀，只对之后新增的轮次执行常规折叠，避免立即展开刚生成的无损归档。
-function takeHandoffPrefix(body, handoff, opts) {
-  const chat = !Array.isArray(body.input)
-  const field = chat ? "messages" : "input"
-  const items = body[field]
-  if (!Array.isArray(items) || !items.length) return
-  const { cut, user } = handoffBoundary(items, handoff, chat)
-  if (handoff.fresh && !chat && cut > 0) {
-    const history = items.slice(0, cut)
-    // 旧会话的并行调用可能现在才返回。把迟到的结果和调用一起汇总，
-    // 避免将孤立的工具结果或旧推理条目带回新会话。
-    const calls = new Set(history.filter(isResponsesCallItem).map(item => item.call_id).filter(Boolean))
-    body.input = []
-    for (const item of items.slice(cut)) {
-      if (isResponsesOutputItem(item) && calls.has(item.call_id)) history.push(item)
-      else body.input.push(item)
-    }
-    const opening = freshSessionInput(history, user, opts)
-    debugLog(opts, "新会话：前 " + cut + " 项整理为首问，追加 " + body.input.length + " 项")
-    return { field, items: [opening] }
-  }
-  const past = []
-  const kept = []
-  const instructions = []
-  const known = chat ? isKnownChatMessage : isKnownResponsesItem
-  for (let i = 0; i < cut; i++) {
-    const item = items[i]
-    if (item?.role === "system" || item?.role === "developer") {
-      instructions.push(item)
-    } else if (i === user || isEnvironment(item)) {
-      kept.push(item)
-    } else if (opts.digest === "summary" && !known(item) && expandMagpieSummary(item) === item) {
-      kept.push(item)
-    } else {
-      past.push(item)
-    }
-  }
-  if (!past.length) return
-
-  let checkpoint
-  if (opts.digest === "lossless") {
-    checkpoint = chat
-      ? buildChatArchiveMessage(expandArchives(past, unpackChatArchive))
-      : buildResponsesArchiveItem(expandArchives(past, unpackResponsesArchive).map(expandMagpieSummary))
-  } else {
-    const text = buildCompactionSummary(past, opts.maxDigestChars, chat)
-    checkpoint = chat
-      ? { role: "user", content: text }
-      : { type: "message", role: "user", content: [{ type: "input_text", text }] }
-  }
-  body[field] = kept.concat(items.slice(cut))
-  debugLog(opts, "会话交接：汇总 " + past.length + " 项，保留 " + body[field].length + " 项")
-  return { field, items: instructions.concat(checkpoint) }
-}
-
 // 返回 { body, totalTurns, cutTurns, epoch }；没到阈值或形态不对返回 null。
 function foldResponses(body, opts, emergency) {
   if (!Array.isArray(body.input) || body.input.length === 0) return null
@@ -911,12 +777,12 @@ function debugLog(opts, message) {
 
 // 出网关前的请求体处理：协议改写 + 轮次折叠，只解析一次。
 // 传入请求头时还会识别 Codex 摘要任务，返回本地 Response。
-// 解析失败、非对话请求体、以及未折叠或交接的 chat 请求体都保留原始字节。
+// 解析失败、非对话请求体、以及未折叠的 chat 请求体都保留原始字节。
 // emergency：网关已判轮数超限，只保留最近 emergencyKeepTurns 轮。
 //
 // log 打开时**每条路径**都打一行（解析失败、已关闭、未识别形态也算）：
 // 一行都没有就说明请求根本没走本插件的 loader.fetch，而不是计数或阈值的问题。
-function prepareRequest(text, opts, { headers, sessions, newSession, emergency = false } = {}) {
+function prepareRequest(text, opts, { headers, emergency = false } = {}) {
   let body
   try {
     body = JSON.parse(text)
@@ -935,36 +801,19 @@ function prepareRequest(text, opts, { headers, sessions, newSession, emergency =
   if (opts.enabled && Array.isArray(body.input) && text.includes(LEGACY_NOTICE)) {
     body.input = body.input.filter(item => !isResponsesMessage(item, "assistant") || !itemText(item).startsWith(LEGACY_NOTICE))
   }
-  let session
-  if (opts.enabled && sessions && !compacting && (isResponses || Array.isArray(body.messages))) {
-    // 从未轮换缓存键的原始请求取会话标识。只改发往 Pirten 的副本。
-    session = sessionForRequest(sessions, body, headers, opts.digest, newSession)
-  }
-  const handoff = session?.upstream?.id ? session.upstream : null
-  if ((handoff || compacting) && Array.isArray(body.input)) {
-    body.input = splitCodexContext(body.input)
-  }
   if (compacting) {
     // 最后一项是宿主的摘要指令。先汇总完整历史，避免先折叠造成二次截断。
-    const history = body.input.slice(0, -1)
+    const history = splitCodexContext(body.input.slice(0, -1))
     const summary = buildCompactionSummary(history, opts.maxDigestChars)
     debugLog(opts, `Codex 本地压缩：${history.length} 项 → ${summary.length} 字符`)
     return { response: compactionResponse(body, summary) }
   }
 
   if (isResponses) normalizeResponsesObject(body)
-  // 保留原始 compaction 条目至交接点确定，随后再展开剩余的 Magpie 摘要。
-  const prefix = handoff && takeHandoffPrefix(body, handoff, opts)
   if (opts.enabled && Array.isArray(body.input)) body.input = body.input.map(expandMagpieSummary)
   const folded = foldRequestHistory(body, opts, emergency)
-  const outgoing = folded ?? body
-  if (prefix) outgoing[prefix.field] = prefix.items.concat(outgoing[prefix.field])
-  if (handoff) {
-    headers = new Headers(headers)
-    applySession(outgoing, headers, session.key, handoff, opts.rotateCacheKey)
-  }
-  if (isResponses || folded || handoff) text = JSON.stringify(outgoing)
-  return { text, headers, session }
+  if (isResponses || folded) text = JSON.stringify(folded ?? body)
+  return { text, headers, conversation: isResponses || Array.isArray(body.messages) }
 }
 
 function prepareRequestBody(text, opts, emergency = false, headers) {
@@ -975,6 +824,10 @@ function prepareRequestBody(text, opts, emergency = false, headers) {
 function foldRequestHistory(body, opts, emergency) {
   if (!opts.enabled && !emergency) {
     debugLog(opts, "已关闭（turnGuard: false），未折叠")
+    return null
+  }
+  if (opts.onLimit === "preserve") {
+    debugLog(opts, "保留原始轮次和工具记录")
     return null
   }
   if (opts.onLimit === "compact" && !emergency) {
@@ -1049,29 +902,9 @@ function markEscalated(key) {
   while (escalatedAt.size > ESCALATION_MAX_ENTRIES) escalatedAt.delete(escalatedAt.keys().next().value)
 }
 
-function resetEscalations() {
-  escalatedAt.clear()
-}
-
-async function retrySession({ send, request, originalText, headers, sessions, turnGuard }) {
-  const newSession = nextSession(sessions, request.session)
-  debugLog(turnGuard, "会话累计调用已满，交接当前任务并重试")
-  const next = prepareRequest(originalText, turnGuard, { headers, sessions, newSession })
-  const retry = await send(next)
-  if (!request.session.codex || newSession.fresh) return retry
-  if ((await readLimitError(retry))?.kind !== "session") return retry
-
-  // 带原生历史的交接仍被判为旧会话。把历史整理成一条独立的首问，
-  // 由同一 Codex 请求接收新会话的真实上游响应。
-  const fresh = nextSession(sessions, next.session, true)
-  debugLog(turnGuard, "上游再次判定会话已满，使用独立任务摘要启动新会话")
-  return send(prepareRequest(originalText, turnGuard, { headers, sessions, newSession: fresh }))
-}
-
 async function handleTurnLimit(res, context) {
-  const limit = await readLimitError(res)
+  const limit = await readTurnLimit(res)
   if (!limit) return res
-  if (limit.kind === "session") return retrySession(context)
 
   // 历史轮数超限时保留原有流程，同一段历史最多交给宿主压缩一次。
   const { send, request, turnGuard } = context
@@ -1084,110 +917,13 @@ async function handleTurnLimit(res, context) {
   }
   const emergency = prepareRequestBody(requestText, turnGuard, true)
 
-  if (turnGuard.onLimit === "compact" && mayEscalate) return escalate(limit.text)
-  if (emergency === requestText) return mayEscalate ? escalate(limit.text) : res
+  if (turnGuard.onLimit === "compact" && mayEscalate) return escalate(limit)
+  if (emergency === requestText) return mayEscalate ? escalate(limit) : res
 
-  const retry = await send({ headers: request.headers, text: emergency, session: request.session })
-  const retryLimit = await readLimitError(retry)
-  if (retryLimit?.kind === "session") return retrySession(context)
-  if (retryLimit?.kind === "turns" && mayEscalate) return escalate(retryLimit.text)
+  const retry = await send({ headers: request.headers, text: emergency })
+  const retryLimit = await readTurnLimit(retry)
+  if (retryLimit && mayEscalate) return escalate(retryLimit)
   return retry
-}
-
-// 探测一个模型能不能带工具调用。
-//
-// 网关按模型分上游账号池，池子会变：同一个模型今天能带工具、明天可能不能
-// （换成了只支持 Chat Completions 的上游，就报
-// "requires Responses for tool calls; this account only supports Chat Completions"）。
-// 所以能力只能现测，不能写死在清单里。
-//
-// 用 tool_choice 强制调用来探测：只带 tools 而不强制，模型可以走纯文本回答，
-// 网关的通道检查就不会触发（实测 tool_choice:none 在不支持工具的通道上也通过）。
-//
-// 返回 true / false；探测本身失败（限流、模型已不在池子里、网络问题）返回 null，
-// 表示"这次没测出来"，调用方应保留原值而不是当成 false。
-async function probeToolSupport(baseUrl, key, model, ua) {
-  try {
-    const res = await fetch(`${baseUrl.replace(/\/+$/, "")}/responses`, {
-      method: "POST",
-      headers: {
-        authorization: `Bearer ${key}`,
-        "content-type": "application/json",
-        "user-agent": ua,
-      },
-      body: JSON.stringify({
-        model,
-        input: "probe",
-        tools: [
-          {
-            type: "function",
-            name: "probe_tool",
-            description: "Tool support probe. Never call it.",
-            parameters: { type: "object", properties: {}, additionalProperties: false },
-          },
-        ],
-        tool_choice: { type: "function", name: "probe_tool" },
-        max_output_tokens: 16,
-        // 网关只放行流式交互请求，非流式一律 403 batch_processing_not_allowed（实测）。
-        stream: true,
-      }),
-    })
-    // 探测只看通道是否接受这次请求，不用读完 SSE。
-    if (res.ok) {
-      await res.body?.cancel?.().catch?.(() => {})
-      return true
-    }
-    const text = await res.text()
-    let message = text
-    try {
-      message = JSON.parse(text)?.error?.message ?? text
-    } catch {}
-    // 明确的"不支持工具"才是 false。
-    // 注意别把"模型不在账号池里"（not supported by any configured account）
-    // 也算进去——那是"这次没测出来"，不是"这个模型不支持工具"。
-    if (/only supports chat completions|does not support (tool|function)|tool[_ ]?call[s]? (is |are )?not (supported|available)|tools? (is |are )?not (supported|available|allowed)/i.test(message)) {
-      return false
-    }
-    return null
-  } catch {
-    return null
-  }
-}
-
-// 探测结果按 (网关, key, 模型) 缓存，TTL 6 小时：账号池不会几分钟一变，
-// 没必要每次登录都重打一轮探测。
-const PROBE_TTL_MS = 6 * 60 * 60 * 1000
-const probeCache = new Map()
-
-function cacheKey(baseUrl, key, model) {
-  return `${baseUrl}\n${key}\n${model}`
-}
-
-function cachedProbe(baseUrl, key, model) {
-  const hit = probeCache.get(cacheKey(baseUrl, key, model))
-  if (!hit) return undefined
-  if (Date.now() - hit.at > PROBE_TTL_MS) {
-    probeCache.delete(cacheKey(baseUrl, key, model))
-    return undefined
-  }
-  return hit.value
-}
-
-function rememberProbe(baseUrl, key, model, value) {
-  if (value === null) return
-  probeCache.set(cacheKey(baseUrl, key, model), { at: Date.now(), value })
-}
-
-// 一次最多 limit 个并发。
-async function mapWithLimit(items, limit, fn) {
-  let index = 0
-  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
-    while (index < items.length) {
-      const item = items[index++]
-      await fn(item)
-    }
-  })
-  await Promise.all(workers)
 }
 
 export const _internal = {
@@ -1261,14 +997,15 @@ export const PirtenPlugin = async (input, options) => {
       async loader(getAuth) {
         const auth = await getAuth()
         if (auth?.type !== "api" || !auth.key) return {}
-        const sessions = new Map()
+        const authorization = `Bearer ${auth.key}`
+        let suspension
         return {
           baseURL: baseUrl,
           apiKey: auth.key,
           headers: { "User-Agent": pickUserAgent(null, userAgent) },
           async fetch(input, init) {
             const headers = new Headers(init?.headers)
-            if (!headers.get("authorization")) headers.set("authorization", `Bearer ${auth.key}`)
+            if (!headers.get("authorization")) headers.set("authorization", authorization)
 
             // Preserve the client's actual User-Agent when present; otherwise use the configured fallback.
             const incomingUa = headers.get("user-agent")
@@ -1282,23 +1019,32 @@ export const PirtenPlugin = async (input, options) => {
 
             const bodyIsText = typeof body === "string"
             const originalText = bodyIsText ? body : new TextDecoder().decode(body)
-            // 规范化、折叠或会话交接都会改变字节数，交给 fetch 按实际请求重新计算。
+            // 规范化、折叠都会改变字节数，交给 fetch 按实际请求重新计算。
             headers.delete("content-length")
-            const request = prepareRequest(originalText, turnGuard, { headers, sessions })
+            const request = prepareRequest(originalText, turnGuard, { headers })
             if (request.response) return request.response
+            // Magpie 已开始转发流时，宿主可能在收到 403 后立即重连。
+            // 只在同一登录、同一凭据下短暂复用明确的停用错误，压缩仍能在本地完成。
+            const guard = turnGuard.enabled && request.conversation
+            const sameAccount = guard && headers.get("authorization") === authorization
             const send = async (outgoing) => {
+              if (sameAccount && suspension?.until > Date.now()) return suspension.response.clone()
               const response = await fetch(input, {
                 ...init,
                 headers: outgoing.headers,
                 body: encodeBody(outgoing.text, bodyIsText),
               })
-              const upstream = outgoing.session?.upstream
-              if (response.ok && upstream) upstream.calls++
+              if (sameAccount && response.status === 403) {
+                const message = errorMessage(await response.clone().text()).replace(/\s/g, "")
+                if (/通过率过低.{0,12}暂停(?:API)?调用/i.test(message)) {
+                  suspension = { until: Date.now() + SUSPENSION_COOLDOWN_MS, response: response.clone() }
+                }
+              }
               return response
             }
             const res = await send(request)
-            if (res.ok || !request.session) return res
-            return handleTurnLimit(res, { send, request, originalText, headers, sessions, turnGuard })
+            if (!guard || turnGuard.onLimit === "preserve" || res.status !== 400) return res
+            return handleTurnLimit(res, { send, request, turnGuard })
           },
         }
       },

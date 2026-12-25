@@ -8,6 +8,10 @@ const manifest = JSON.parse(await Bun.file(new URL("../package.json", import.met
 test("页面默认值与插件、manifest 三处一致", () => {
   expect(DEFAULTS).toEqual(_internal.TURN_GUARD_DEFAULTS)
   expect(manifest.magpie.options.turnGuard).toEqual(DEFAULTS)
+  expect(toFormValues(undefined)).toMatchObject({ onLimit: "preserve", rotateCacheKey: false })
+  const saved = { onLimit: "fold", rotateCacheKey: true }
+  expect(toFormValues(saved)).toMatchObject(saved)
+  expect(_internal.resolveTurnGuard(saved)).toEqual(toFormValues(saved))
 })
 
 test("manifest 声明了设置页，且页面文件都在 files 里", () => {
@@ -27,7 +31,7 @@ test("表单值按插件同一套规则钳制", () => {
   expect(normalizeTurnGuard({ maxTurns: 40, keepRecentTurns: 500 }).keepRecentTurns).toBe(35)
   expect(normalizeTurnGuard({ maxTurns: "abc" }).maxTurns).toBe(DEFAULTS.maxTurns)
   expect(normalizeTurnGuard({ onLimit: "nonsense", digest: "nonsense", mode: "nonsense" })).toMatchObject({
-    onLimit: "fold",
+    onLimit: "preserve",
     digest: "summary",
     mode: "checkpoint",
   })
